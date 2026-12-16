@@ -1,0 +1,7 @@
+numpy>=1.26
+opencv-python>=4.9
+mss>=9.0
+pydirectinput>=1.0.4
+pywin32>=306
+PyYAML>=6.0
+pynput>=1.7

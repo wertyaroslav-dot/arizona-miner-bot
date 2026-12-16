@@ -1,0 +1,2433 @@
+script_name('Arizona Miner')
+script_authors('ownedflow / adapted for python-bot project')
+script_version('2.9-lua')
+local imgui    = require 'imgui'
+local encoding = require 'encoding'
+local inicfg   = require 'inicfg'
+local hook     = require 'lib.samp.events'
+local memory   = require 'memory'
+local ffi      = require 'ffi'
+encoding.default = 'CP1251'
+local u8  = encoding.UTF8
+local cp1 = encoding.CP1251
+-- Localized hot functions (faster lookups inside per-frame loops)
+local floor, ceil = math.floor, math.ceil
+local sin, sqrt, abs, pi = math.sin, math.sqrt, math.abs, math.pi
+local mmin, mmax = math.min, math.max
+local band, bor, lshift, rshift = bit.band, bit.bor, bit.lshift, bit.rshift
+local getDist = getDistanceBetweenCoords3d
+local sfmt = string.format
+local osclock, ostime = os.clock, os.time
+-- FFI and Memory
+ffi.cdef[[
+    typedef struct { float x, y, z; } RwV3d;
+    typedef struct { RwV3d pos; float heading; } CSimpleTransform;
+    typedef struct { uint32_t vtable; CSimpleTransform placement; void* matrix; } CPlaceable;
+    typedef struct { uint32_t vtable; CSimpleTransform placement; void* pMatrix; void* pRwObject; uint32_t flags1; uint16_t nRandomSeed; uint16_t nModelIndex; void* pReferences; void* pStreamingLink; int16_t nScanCode; int8_t nIplIndex; uint8_t nAreaCode; int32_t nLodIndex; uint8_t nNumLodChildren; uint8_t nNumLodChildrenRendered; uint8_t nTypeStatus; uint8_t _pad; } CEntityMin;
+    typedef union { struct { uint8_t nId : 7; uint8_t bEmpty : 1; }; uint8_t nValue; } tPoolObjectFlags;
+    typedef struct { uintptr_t pObjects; tPoolObjectFlags* byteMap; int32_t nSize; int32_t nFirstFree; uint8_t bOwnsAllocations; uint8_t field_11; } CPool;
+    typedef struct { RwV3d right; uint32_t flags1; RwV3d up; uint32_t flags2; RwV3d at; uint32_t flags3; RwV3d pos; uint32_t flags4; } CMatrixGTA;
+]]
+local function getObjectPool()
+    local ptr = memory.getuint32(0xB7449C)
+    if ptr == 0 then return nil end
+    return ffi.cast('CPool*', ptr)
+end
+local function getObjectPosition(entityPtr)
+    local ent = ffi.cast('CEntityMin*', entityPtr)
+    if ent.pMatrix ~= nil then
+        local mat = ffi.cast('CMatrixGTA*', ent.pMatrix)
+        return mat.pos.x, mat.pos.y, mat.pos.z
+    else
+        return ent.placement.pos.x, ent.placement.pos.y, ent.placement.pos.z
+    end
+end
+-- Constants
+local ORE_MODEL = 3930
+local DB_FILE = getWorkingDirectory() .. '\\config\\miner_db.dat'
+local oreTextures = {
+    ['cs_rockdetail2'] = 1,
+    ['ab_flakeywall']  = 2,
+    ['metalic128']     = 3,
+    ['Strip_Gold']     = 4,
+    ['gold128']        = 5,
+}
+local oreTypeTag = {
+    [1] = u8'Камень',
+    [2] = u8'Бронза',
+    [3] = u8'Серебро',
+    [4] = u8'Золото',
+    [5] = u8'Металл'
+}
+local oreTypeColor = {
+    [0] = 0xFFAAAAAA,
+    [1] = 0xFFDDDDDD,
+    [2] = 0xFF8899AA,
+    [3] = 0xFF42F4DF,
+    [4] = 0xFFFF7722,
+    [5] = 0xFFFFDD00,
+}
+-- Config
+local cfgDefault = {
+    main = {
+        cjrun = false,
+        infrun = false,
+        antifail = false,
+        automine = false,
+        fastwalk = false,
+        walkspeed = 1.5,
+        spawn_time = 380,
+        esp_basic = true,
+        render_lines = true,
+        stats = false,
+        hospital = true,
+        hospital_radius = 12
+    },
+    adv = {
+        esp_smart = false,
+        autoroute = false,
+        turn_rate = 140,
+        hud_x = 100,
+        hud_y = 650
+    },
+    price = {
+        stone  = 0,
+        bronze = 0,
+        silver = 0,
+        gold   = 0,
+        metal  = 0
+    },
+    ores = {
+        models = '3930',
+        autolearn = true
+    },
+    routes = {
+        list   = '',
+        active = ''
+    },
+    auto = {
+        auto_respond = false,
+        auto_respond_text = '',
+        auto_respond_delay = 3
+    }
+}
+local cfg = inicfg.load(cfgDefault, 'miner_v2')
+-- inicfg can coerce values to numbers; force route fields to be strings (keep numeric names)
+if type(cfg.routes) ~= 'table' then cfg.routes = { list = '', active = '' } end
+cfg.routes.list   = (cfg.routes.list   ~= nil) and tostring(cfg.routes.list)   or ''
+cfg.routes.active = (cfg.routes.active ~= nil) and tostring(cfg.routes.active) or ''
+local function saveCfg() inicfg.save(cfg, 'miner_v2') end
+local function tobool(v) return v == true or v == 1 or v == '1' or v == 'true' end
+-- ===== Ore models: configurable list + auto-learn =====
+local oreModelList = {}
+local oreModelSet = {}
+local function parseOreModels(s)
+    oreModelList = {}; oreModelSet = {}
+    for num in tostring(s or '3930'):gmatch('%d+') do
+        local m = tonumber(num)
+        if m and m ~= 19300 and not oreModelSet[m] then oreModelList[#oreModelList + 1] = m; oreModelSet[m] = true end
+    end
+    if #oreModelList == 0 then oreModelList = {3930}; oreModelSet[3930] = true end
+end
+parseOreModels(cfg.ores.models)
+local oreLib = {
+    isOre = function(m) return oreModelSet[m] == true end,
+    add = function(m)
+        if not m or m <= 0 or oreModelSet[m] then return false end
+        oreModelList[#oreModelList + 1] = m; oreModelSet[m] = true
+        cfg.ores.models = table.concat(oreModelList, ','); saveCfg()
+        return true
+    end,
+    str = function() return table.concat(oreModelList, ',') end,
+    learnEnabled = function() return tobool(cfg.ores.autolearn) end,
+    log = function(msg)
+        pcall(function()
+            local f = io.open(getWorkingDirectory() .. '\\config\\ai_log.txt', 'a')
+            if f then f:write(os.date('%H:%M:%S ') .. tostring(msg) .. '\n'); f:close() end
+        end)
+    end,
+}
+-- Ensure auto section exists
+if type(cfg.auto) ~= 'table' then cfg.auto = { auto_respond = false, auto_respond_text = '', auto_respond_delay = 3 } end
+-- Ensure ores section exists
+if type(cfg.ores) ~= 'table' then cfg.ores = {} end
+cfg.ores.models = (cfg.ores.models ~= nil) and tostring(cfg.ores.models) or '3930'
+if cfg.ores.autolearn == nil then cfg.ores.autolearn = true end
+if tonumber(cfg.adv.turn_rate) == nil then cfg.adv.turn_rate = 140 end
+if cfg.main.hospital == nil then cfg.main.hospital = true end
+if tonumber(cfg.main.hospital_radius) == nil then cfg.main.hospital_radius = 12 end
+-- ImGui vars
+local imBool = imgui.ImBool
+local imInt  = imgui.ImInt
+local ui = {
+    window      = imBool(false),
+    cjrun       = imBool(tobool(cfg.main.cjrun)),
+    infrun      = imBool(tobool(cfg.main.infrun)),
+    antifail    = imBool(tobool(cfg.main.antifail)),
+    automine    = imBool(tobool(cfg.main.automine)),
+    fastwalk    = imBool(tobool(cfg.main.fastwalk)),
+    walkspeed   = imgui.ImFloat(cfg.main.walkspeed),
+    spawn_time  = imInt(cfg.main.spawn_time),
+    esp_basic   = imBool(tobool(cfg.main.esp_basic)),
+    render_lines= imBool(tobool(cfg.main.render_lines)),
+    stats       = imBool(tobool(cfg.main.stats)),
+    esp_smart   = imBool(tobool(cfg.adv.esp_smart)),
+    autoroute   = imBool(tobool(cfg.adv.autoroute)),
+    p_stone     = imInt(cfg.price.stone),
+    p_bronze    = imInt(cfg.price.bronze),
+    p_silver    = imInt(cfg.price.silver),
+    p_gold      = imInt(cfg.price.gold),
+    p_metal     = imInt(cfg.price.metal),
+    auto_respond = imBool(tobool(cfg.auto.auto_respond)),
+    auto_respond_text = imgui.ImBuffer(256),
+    auto_respond_delay = imInt(cfg.auto.auto_respond_delay or 3)
+}
+ui.bot_paused = false
+-- ===== Hospital guard: выключение бота при попадании в больницу (в oreLib.hosp — не тратим upvalues) =====
+do
+    local H = {}
+    local file = getWorkingDirectory() .. '\\config\\miner_hospital.dat'
+    H.points = {}
+    function H.load()
+        H.points = {}
+        local f = io.open(file, 'r')
+        if not f then return end
+        for line in f:lines() do
+            local x, y, z = line:match('([%d%.%-]+)|([%d%.%-]+)|([%d%.%-]+)')
+            if x then H.points[#H.points + 1] = { x = tonumber(x), y = tonumber(y), z = tonumber(z) } end
+        end
+        f:close()
+    end
+    function H.save()
+        local f = io.open(file, 'w')
+        if not f then return end
+        for i = 1, #H.points do
+            local pt = H.points[i]
+            f:write(string.format('%.3f|%.3f|%.3f\n', pt.x, pt.y, pt.z))
+        end
+        f:close()
+    end
+    function H.add(x, y, z)
+        for i = 1, #H.points do
+            local pt = H.points[i]
+            if getDist(x, y, z, pt.x, pt.y, pt.z) < 8.0 then return false end
+        end
+        H.points[#H.points + 1] = { x = x, y = y, z = z }
+        H.save()
+        return true
+    end
+    function H.isPos(x, y, z)
+        local r = tonumber(cfg.main.hospital_radius) or 12.0
+        for i = 1, #H.points do
+            local pt = H.points[i]
+            if getDist(x, y, z, pt.x, pt.y, pt.z) < r then return true end
+        end
+        return false
+    end
+    function H.disable(reason)
+        ui.autoroute.v = false; ui.automine.v = false
+        cfg.adv.autoroute = false; cfg.main.automine = false
+        ui.bot_paused = false
+        saveCfg()
+        oreLib.log('[DISABLE] ' .. tostring(reason))
+        sampAddChatMessage(u8:decode(u8'{FFAA00}[Miner] ') .. reason .. u8:decode(u8'. /mine - включить снова.'), -1)
+    end
+    H.load()
+    oreLib.hosp = H
+end
+-- Pre-fill auto_respond_text buffer from config
+if cfg.auto.auto_respond_text and cfg.auto.auto_respond_text ~= '' then
+    pcall(function()
+        local txt = u8(tostring(cfg.auto.auto_respond_text))
+        ffi.copy(ui.auto_respond_text.v, txt)
+    end)
+end
+-- Auto-respond state
+local lastAutoRespondTime = 0
+local autoRespondCooldown = cfg.auto.auto_respond_delay or 3
+-- ============================================================
+-- UI: neon theme + custom widgets (tabs, toggle switches)
+-- ============================================================
+local activeTab = 1
+local TABS = {
+    u8'Основное',
+    u8'ESP',
+    u8'Бот',
+    u8'База',
+    u8'Спавн',
+    u8'Доход',
+    u8'Маршруты',
+    u8'Авто-ответ'
+}
+local NEON1    = imgui.ImVec4(0.05, 0.85, 1.00, 1.00)  -- cyan accent
+local NEON2    = imgui.ImVec4(0.61, 0.35, 1.00, 1.00)  -- purple accent
+local NEON3    = imgui.ImVec4(0.00, 1.00, 0.72, 1.00)  -- emerald
+local COL_ON   = imgui.ImVec4(0.00, 0.72, 0.92, 1.00)
+local COL_ONH  = imgui.ImVec4(0.05, 0.85, 1.00, 1.00)
+local COL_OFF  = imgui.ImVec4(0.12, 0.14, 0.19, 1.00)
+local COL_OFFH = imgui.ImVec4(0.18, 0.21, 0.28, 1.00)
+local COL_OK   = imgui.ImVec4(0.20, 1.00, 0.55, 1.00)
+local COL_WARN = imgui.ImVec4(1.00, 0.65, 0.00, 1.00)
+local COL_DIM  = imgui.ImVec4(0.35, 0.40, 0.50, 1.00)
+local themeApplied = false
+local function applyTheme()
+    local s = imgui.GetStyle()
+    s.WindowRounding = 12
+    s.ChildRounding = 10
+    s.FrameRounding = 8
+    s.PopupRounding = 8
+    s.ScrollbarRounding = 10
+    s.GrabRounding = 8
+    s.WindowBorderSize = 1
+    s.FrameBorderSize = 0
+    s.WindowPadding = imgui.ImVec2(16, 14)
+    s.FramePadding = imgui.ImVec2(10, 6)
+    s.ItemSpacing = imgui.ImVec2(10, 8)
+    s.ItemInnerSpacing = imgui.ImVec2(8, 6)
+    s.ScrollbarSize = 12
+    s.GrabMinSize = 10
+    s.WindowTitleAlign = imgui.ImVec2(0.5, 0.5)
+    local function C(name, r, g, b, a)
+        local id = imgui.Col[name]
+        if id ~= nil then
+            s.Colors[id] = imgui.ImVec4(r, g, b, a)
+        end
+    end
+    C('Text',                0.92, 0.96, 0.99, 1.00)
+    C('TextDisabled',        0.40, 0.48, 0.56, 1.00)
+    C('WindowBg',            0.028,0.035,0.055,0.98)
+    C('ChildBg',             0.045,0.055,0.080,0.60)
+    C('PopupBg',             0.040,0.050,0.075,0.98)
+    C('Border',              0.05, 0.85, 1.00, 0.18)
+    C('BorderShadow',        0.00, 0.00, 0.00, 0.00)
+    C('FrameBg',             0.08, 0.10, 0.15, 1.00)
+    C('FrameBgHovered',      0.10, 0.18, 0.26, 1.00)
+    C('FrameBgActive',       0.05, 0.85, 1.00, 0.25)
+    C('TitleBg',             0.025,0.030,0.050,1.00)
+    C('TitleBgActive',       0.035,0.25, 0.38, 1.00)
+    C('TitleBgCollapsed',    0.025,0.030,0.050,0.75)
+    C('Button',              0.08, 0.12, 0.18, 1.00)
+    C('ButtonHovered',       0.05, 0.55, 0.85, 0.45)
+    C('ButtonActive',        0.05, 0.85, 1.00, 0.60)
+    C('Header',              0.08, 0.14, 0.20, 1.00)
+    C('HeaderHovered',       0.05, 0.85, 1.00, 0.25)
+    C('HeaderActive',        0.05, 0.85, 1.00, 0.40)
+    C('CheckMark',           0.05, 0.92, 1.00, 1.00)
+    C('SliderGrab',          0.05, 0.85, 1.00, 0.85)
+    C('SliderGrabActive',    0.61, 0.35, 1.00, 1.00)
+    C('Separator',           0.05, 0.85, 1.00, 0.15)
+    C('SeparatorHovered',    0.05, 0.85, 1.00, 0.50)
+    C('SeparatorActive',     0.61, 0.35, 1.00, 0.80)
+    C('ScrollbarBg',         0.020,0.025,0.045,0.60)
+    C('ScrollbarGrab',       0.08, 0.14, 0.20, 1.00)
+    C('ScrollbarGrabHovered',0.05, 0.85, 1.00, 0.35)
+    C('ScrollbarGrabActive', 0.61, 0.35, 1.00, 0.80)
+    C('PlotHistogram',       0.05, 0.85, 1.00, 1.00)
+    C('PlotHistogramHovered',0.61, 0.35, 1.00, 1.00)
+    C('Tab',                 0.08, 0.12, 0.18, 1.00)
+    C('TabHovered',          0.05, 0.55, 0.85, 0.45)
+    C('TabActive',           0.61, 0.35, 1.00, 0.80)
+end
+-- ON/OFF pill toggle: colored button + label. Returns true when toggled.
+-- Premium ON/OFF pill toggle with glow
+local function uiToggle(label, var)
+    local on = var.v
+    local btnCol   = on and COL_ON  or COL_OFF
+    local btnHover = on and COL_ONH or COL_OFFH
+    local textLbl  = on and u8'  ON  ' or u8'  OFF '
+    imgui.PushStyleColor(imgui.Col.Button,        btnCol)
+    imgui.PushStyleColor(imgui.Col.ButtonHovered, btnHover)
+    imgui.PushStyleColor(imgui.Col.ButtonActive,  btnHover)
+    imgui.PushStyleVar(imgui.StyleVar.FrameRounding, 12)
+    local clicked = imgui.Button(textLbl .. '##' .. label, imgui.ImVec2(64, 26))
+    imgui.PopStyleVar()
+    imgui.PopStyleColor(3)
+    imgui.SameLine()
+    if on then
+        imgui.TextColored(NEON1, label)
+    else
+        imgui.TextColored(COL_DIM, label)
+    end
+    if clicked then var.v = not var.v end
+    return clicked
+end
+-- Row of tab buttons; active tab highlighted with the purple accent.
+-- Premium pill-style tab bar
+local function drawTabs()
+    local windowW = imgui.GetWindowWidth()
+    local tabCount = #TABS
+    local padding = 4
+    local availW = windowW - 32
+    local tabW = floor((availW - padding * (tabCount - 1)) / tabCount)
+    if tabW < 45 then tabW = 45 end
+    imgui.PushStyleVar(imgui.StyleVar.FrameRounding, 8)
+    imgui.PushStyleVar(imgui.StyleVar.ItemSpacing, imgui.ImVec2(padding, 8))
+    for i = 1, tabCount do
+        if i > 1 then imgui.SameLine() end
+        local sel = (activeTab == i)
+        if sel then
+            imgui.PushStyleColor(imgui.Col.Button,        imgui.ImVec4(0.50, 0.28, 0.90, 1.00))
+            imgui.PushStyleColor(imgui.Col.ButtonHovered, imgui.ImVec4(0.55, 0.32, 0.95, 1.00))
+            imgui.PushStyleColor(imgui.Col.ButtonActive,  imgui.ImVec4(0.61, 0.35, 1.00, 1.00))
+            imgui.PushStyleColor(imgui.Col.Text,          imgui.ImVec4(1.00, 1.00, 1.00, 1.00))
+        else
+            imgui.PushStyleColor(imgui.Col.Button,        imgui.ImVec4(0.06, 0.08, 0.12, 1.00))
+            imgui.PushStyleColor(imgui.Col.ButtonHovered, imgui.ImVec4(0.10, 0.14, 0.22, 1.00))
+            imgui.PushStyleColor(imgui.Col.ButtonActive,  imgui.ImVec4(0.14, 0.18, 0.28, 1.00))
+            imgui.PushStyleColor(imgui.Col.Text,          imgui.ImVec4(0.50, 0.55, 0.65, 1.00))
+        end
+        if imgui.Button(TABS[i] .. '##tab' .. i, imgui.ImVec2(tabW, 30)) then activeTab = i end
+        imgui.PopStyleColor(4)
+    end
+    imgui.PopStyleVar(2)
+end
+-- Database
+local oreDB          = {}
+local oreCount       = 0     -- maintained incrementally (no full scans to count)
+local lastDbSaveTime = 0
+local dbSavePending  = false
+local oreSpawnFlash  = {}
+local sessionStart   = osclock()
+local spawnSamples   = { sum = 0, count = 0 }
+-- Auto-route state
+local routeBanned    = {}   -- key -> os.clock() when ban expires
+local routeTarget    = nil  -- current target ore key
+local RUN_SPEED      = 4.0  -- approx m/s for run
+local ARRIVE_DIST    = 1.8  -- stop distance from ore
+local STUCK_CHECK    = 1.8  -- seconds between stuck checks
+local STUCK_MIN_MOVE = 0.5  -- min progress to not be stuck
+local MAX_BOUNCE     = 3    -- bounce attempts before banning
+local BAN_TIME       = 30.0 -- seconds to ignore a stuck ore
+-- Границы шахты и признак сеточной метки: кладём в oreLib, чтобы не тратить upvalues main()
+oreLib.inMine = function(x, y, z)
+    return x >= 440.0 and x <= 760.0 and y >= 740.0 and y <= 1000.0 and z > -80.0 and z < 5.0
+end
+oreLib.isMarkerPos = function(x, y, z)
+    local function snap(v) return abs(v * 8.0 - floor(v * 8.0 + 0.5)) < 0.01 end
+    return snap(x) and snap(y) and snap(z)
+end
+local WAIT_AT_ORE    = 10.0 -- max seconds to wait for ore to be mined
+-- ===== Patrol route (waypoints) + recorder =====
+local recording  = false
+local recRoute   = {}
+local MINE_ROUTE = {
+    {x=511.842,y=819.245,z=-23.934},
+    {x=512.528,y=816.703,z=-23.729},
+    {x=513.280,y=814.644,z=-23.694},
+    {x=513.108,y=812.810,z=-23.310},
+    {x=511.397,y=810.352,z=-22.447},
+    {x=509.504,y=808.186,z=-22.445},
+    {x=506.328,y=807.716,z=-21.617},
+    {x=503.683,y=806.976,z=-21.945},
+    {x=502.535,y=803.903,z=-21.265},
+    {x=501.513,y=800.965,z=-21.950},
+    {x=501.269,y=798.733,z=-21.956},
+    {x=501.354,y=796.131,z=-21.961},
+    {x=502.643,y=793.946,z=-21.989},
+    {x=504.611,y=793.265,z=-22.001},
+    {x=507.263,y=793.302,z=-21.997},
+    {x=509.403,y=793.157,z=-22.005},
+    {x=510.659,y=794.793,z=-21.965},
+    {x=511.067,y=796.819,z=-21.945},
+    {x=513.766,y=798.842,z=-22.048},
+    {x=516.269,y=800.510,z=-22.477},
+    {x=516.151,y=802.985,z=-22.693},
+    {x=513.760,y=804.334,z=-22.555},
+    {x=510.782,y=803.955,z=-22.193},
+    {x=508.220,y=802.376,z=-21.945},
+    {x=507.851,y=799.473,z=-21.945},
+    {x=509.841,y=797.529,z=-21.945},
+    {x=512.811,y=796.937,z=-21.937},
+    {x=515.798,y=796.565,z=-21.849},
+    {x=518.694,y=795.687,z=-21.728},
+    {x=521.456,y=794.602,z=-21.410},
+    {x=523.917,y=793.113,z=-21.124},
+    {x=525.717,y=790.731,z=-21.063},
+    {x=527.486,y=788.300,z=-20.957},
+    {x=529.369,y=786.043,z=-20.733},
+    {x=532.027,y=785.168,z=-20.426},
+    {x=533.171,y=787.826,z=-20.385},
+    {x=533.043,y=790.369,z=-20.476},
+    {x=535.751,y=789.429,z=-20.161},
+    {x=538.518,y=788.254,z=-19.833},
+    {x=540.943,y=786.618,z=-19.528},
+    {x=540.836,y=784.597,z=-19.478},
+    {x=538.629,y=786.560,z=-19.770},
+    {x=536.578,y=788.771,z=-20.054},
+    {x=533.913,y=790.213,z=-20.379},
+    {x=531.643,y=792.106,z=-20.624},
+    {x=530.123,y=794.615,z=-21.177},
+    {x=529.012,y=797.422,z=-21.722},
+    {x=527.618,y=799.875,z=-22.362},
+    {x=525.959,y=802.306,z=-23.000},
+    {x=524.636,y=804.949,z=-23.688},
+    {x=524.662,y=807.600,z=-24.596},
+    {x=526.945,y=809.176,z=-25.589},
+    {x=529.791,y=809.924,z=-26.093},
+    {x=532.701,y=809.671,z=-26.398},
+    {x=535.291,y=808.190,z=-26.024},
+    {x=537.528,y=806.240,z=-25.488},
+    {x=539.785,y=804.370,z=-24.979},
+    {x=542.334,y=802.758,z=-24.562},
+    {x=545.126,y=801.558,z=-24.403},
+    {x=547.884,y=800.755,z=-24.994},
+    {x=550.730,y=800.068,z=-25.695},
+    {x=553.616,y=799.400,z=-26.407},
+    {x=556.504,y=798.765,z=-27.120},
+    {x=559.370,y=798.751,z=-27.844},
+    {x=562.343,y=798.670,z=-28.157},
+    {x=565.259,y=797.934,z=-28.226},
+    {x=568.030,y=796.804,z=-28.466},
+    {x=570.862,y=795.834,z=-28.706},
+    {x=573.809,y=794.935,z=-28.953},
+    {x=576.742,y=794.101,z=-29.220},
+    {x=579.550,y=793.181,z=-29.601},
+    {x=582.387,y=792.134,z=-29.935},
+    {x=585.185,y=791.049,z=-30.265},
+    {x=588.062,y=790.189,z=-30.602},
+    {x=591.001,y=789.469,z=-30.945},
+    {x=593.894,y=788.766,z=-31.283},
+    {x=596.752,y=788.097,z=-31.617},
+    {x=599.703,y=787.532,z=-31.961},
+    {x=602.735,y=786.952,z=-32.077},
+    {x=605.760,y=786.334,z=-32.085},
+    {x=608.629,y=785.662,z=-32.084},
+    {x=611.479,y=784.818,z=-32.083},
+    {x=614.380,y=783.829,z=-32.083},
+    {x=616.956,y=782.515,z=-32.084},
+    {x=618.734,y=780.166,z=-32.089},
+    {x=621.486,y=779.686,z=-31.915},
+    {x=623.979,y=780.886,z=-31.688},
+    {x=626.353,y=781.842,z=-31.474},
+    {x=628.400,y=781.279,z=-31.325},
+    {x=630.590,y=781.649,z=-31.153},
+    {x=632.752,y=781.124,z=-30.996},
+    {x=634.962,y=780.580,z=-30.836},
+    {x=637.774,y=779.946,z=-30.632},
+    {x=640.697,y=779.647,z=-30.414},
+    {x=643.682,y=780.087,z=-30.225},
+    {x=646.568,y=780.661,z=-30.224},
+    {x=649.562,y=780.708,z=-30.226},
+    {x=652.615,y=781.031,z=-30.225},
+    {x=655.564,y=781.444,z=-30.225},
+    {x=658.504,y=781.995,z=-30.221},
+    {x=661.498,y=782.661,z=-30.221},
+    {x=664.527,y=783.359,z=-30.231},
+    {x=667.309,y=784.362,z=-30.231},
+    {x=670.173,y=785.383,z=-30.231},
+    {x=673.110,y=786.337,z=-30.227},
+    {x=675.557,y=787.934,z=-30.229},
+    {x=677.431,y=790.329,z=-30.229},
+    {x=679.853,y=792.135,z=-30.226},
+    {x=682.675,y=793.026,z=-30.227},
+    {x=685.508,y=792.054,z=-30.232},
+    {x=686.030,y=789.802,z=-30.239},
+    {x=683.427,y=788.192,z=-30.240},
+    {x=680.822,y=789.106,z=-30.235},
+    {x=680.706,y=792.436,z=-30.226},
+    {x=680.714,y=793.638,z=-30.223},
+    {x=683.282,y=792.986,z=-30.227},
+    {x=685.917,y=794.201,z=-30.222},
+    {x=688.726,y=795.297,z=-30.234},
+    {x=691.586,y=796.433,z=-30.235},
+    {x=694.422,y=797.521,z=-30.236},
+    {x=697.241,y=798.269,z=-30.238},
+    {x=700.317,y=798.328,z=-30.239},
+    {x=703.163,y=799.119,z=-30.243},
+    {x=704.619,y=801.287,z=-30.243},
+    {x=705.140,y=803.516,z=-30.241},
+    {x=704.103,y=806.219,z=-30.235},
+    {x=707.143,y=807.444,z=-30.239},
+    {x=708.931,y=808.749,z=-30.241},
+    {x=710.297,y=810.492,z=-30.241},
+    {x=710.607,y=812.517,z=-30.241},
+    {x=711.083,y=814.628,z=-30.241},
+    {x=711.353,y=817.426,z=-30.240},
+    {x=713.132,y=819.755,z=-30.245},
+    {x=713.981,y=822.687,z=-30.245},
+    {x=714.516,y=825.313,z=-30.236},
+    {x=714.819,y=827.541,z=-30.235},
+    {x=716.239,y=829.198,z=-30.237},
+    {x=717.212,y=831.438,z=-30.238},
+    {x=717.768,y=834.091,z=-30.242},
+    {x=718.191,y=836.800,z=-30.242},
+    {x=717.419,y=839.629,z=-30.239},
+    {x=716.757,y=842.514,z=-30.231},
+    {x=716.666,y=845.419,z=-30.231},
+    {x=715.962,y=848.451,z=-30.229},
+    {x=715.103,y=851.354,z=-30.225},
+    {x=715.548,y=854.255,z=-30.225},
+    {x=716.559,y=856.980,z=-30.227},
+    {x=716.600,y=859.943,z=-29.662},
+    {x=718.370,y=862.269,z=-29.121},
+    {x=719.772,y=864.811,z=-28.552},
+    {x=720.499,y=867.605,z=-27.960},
+    {x=720.667,y=870.555,z=-27.360},
+    {x=720.705,y=873.501,z=-26.901},
+    {x=720.712,y=876.483,z=-26.800},
+    {x=720.719,y=879.466,z=-26.600},
+    {x=720.635,y=882.511,z=-26.545},
+    {x=719.194,y=885.124,z=-26.623},
+    {x=717.337,y=887.573,z=-26.742},
+    {x=715.142,y=889.709,z=-26.932},
+    {x=713.504,y=892.178,z=-27.121},
+    {x=712.104,y=894.356,z=-27.318},
+    {x=710.739,y=896.228,z=-27.751},
+    {x=709.141,y=898.421,z=-28.418},
+    {x=707.580,y=900.563,z=-29.200},
+    {x=706.323,y=902.428,z=-29.877},
+    {x=705.177,y=904.197,z=-30.518},
+    {x=703.988,y=906.049,z=-30.629},
+    {x=702.654,y=908.131,z=-30.578},
+    {x=701.429,y=909.951,z=-30.545},
+    {x=700.120,y=911.831,z=-30.537},
+    {x=698.437,y=914.250,z=-30.526},
+    {x=696.712,y=916.728,z=-30.436},
+    {x=695.009,y=919.176,z=-30.347},
+    {x=693.232,y=921.728,z=-30.254},
+    {x=691.507,y=924.206,z=-30.192},
+    {x=689.782,y=926.670,z=-30.191},
+    {x=688.035,y=929.093,z=-30.191},
+    {x=686.426,y=931.470,z=-30.191},
+    {x=684.942,y=933.304,z=-30.185},
+    {x=683.397,y=935.196,z=-30.190},
+    {x=681.283,y=937.311,z=-30.200},
+    {x=678.719,y=938.944,z=-30.206},
+    {x=676.035,y=940.480,z=-30.452},
+    {x=673.517,y=941.954,z=-31.272},
+    {x=670.996,y=943.453,z=-32.101},
+    {x=668.397,y=944.997,z=-32.673},
+    {x=665.827,y=946.275,z=-33.503},
+    {x=663.216,y=947.378,z=-34.312},
+    {x=660.368,y=947.858,z=-34.804},
+    {x=658.169,y=945.855,z=-35.040},
+    {x=658.551,y=943.009,z=-35.671},
+    {x=659.632,y=940.405,z=-36.648},
+    {x=657.839,y=938.994,z=-36.718},
+    {x=656.167,y=941.302,z=-35.997},
+    {x=654.240,y=941.413,z=-35.928},
+    {x=656.394,y=939.503,z=-36.451},
+    {x=658.066,y=941.441,z=-36.040},
+    {x=656.114,y=940.499,z=-36.196},
+    {x=658.586,y=939.349,z=-36.758},
+    {x=657.867,y=941.211,z=-36.069},
+    {x=657.414,y=939.140,z=-36.593},
+    {x=658.926,y=940.473,z=-36.492},
+    {x=656.855,y=941.039,z=-36.077},
+    {x=655.198,y=942.372,z=-35.709},
+    {x=653.207,y=942.503,z=-35.634},
+    {x=651.098,y=942.500,z=-35.590},
+    {x=649.479,y=944.829,z=-35.211},
+    {x=650.689,y=947.395,z=-35.017},
+    {x=649.412,y=949.983,z=-34.809},
+    {x=646.426,y=950.220,z=-34.778},
+    {x=643.422,y=950.732,z=-34.727},
+    {x=640.403,y=951.109,z=-34.823},
+    {x=637.440,y=950.358,z=-34.997},
+    {x=634.686,y=949.225,z=-35.186},
+    {x=632.028,y=947.890,z=-35.394},
+    {x=629.508,y=946.341,z=-35.592},
+    {x=628.265,y=943.747,z=-36.247},
+    {x=625.714,y=943.074,z=-36.609},
+    {x=625.701,y=945.576,z=-35.920},
+    {x=628.192,y=947.336,z=-35.569},
+    {x=630.919,y=950.643,z=-35.182},
+    {x=629.378,y=949.615,z=-35.324},
+    {x=626.830,y=950.498,z=-35.235},
+    {x=623.790,y=950.346,z=-35.195},
+    {x=620.891,y=950.773,z=-34.644},
+    {x=618.087,y=950.200,z=-34.265},
+    {x=615.088,y=950.103,z=-33.779},
+    {x=612.031,y=949.747,z=-33.324},
+    {x=609.019,y=949.397,z=-33.144},
+    {x=605.989,y=949.045,z=-33.019},
+    {x=602.928,y=948.732,z=-32.895},
+    {x=599.896,y=948.430,z=-32.591},
+    {x=593.979,y=947.840,z=-31.806},
+    {x=591.020,y=947.545,z=-31.451},
+    {x=588.042,y=947.248,z=-31.098},
+    {x=585.055,y=946.950,z=-30.789},
+    {x=582.029,y=946.646,z=-30.725},
+    {x=579.044,y=946.204,z=-30.657},
+    {x=576.079,y=945.744,z=-30.576},
+    {x=573.213,y=946.141,z=-30.491},
+    {x=570.264,y=945.732,z=-30.384},
+    {x=567.414,y=946.208,z=-30.301},
+    {x=564.706,y=945.744,z=-30.053},
+    {x=561.788,y=945.289,z=-29.391},
+    {x=558.905,y=944.739,z=-28.726},
+    {x=556.080,y=943.987,z=-28.052},
+    {x=553.184,y=943.749,z=-27.397},
+    {x=550.382,y=943.058,z=-26.713},
+    {x=547.656,y=942.160,z=-26.026},
+    {x=545.271,y=940.526,z=-25.344},
+    {x=542.704,y=939.174,z=-24.648},
+    {x=540.250,y=937.740,z=-24.016},
+    {x=537.755,y=936.624,z=-24.017},
+    {x=535.528,y=935.287,z=-24.016},
+    {x=532.578,y=935.644,z=-24.176},
+    {x=529.848,y=935.957,z=-24.460},
+    {x=524.366,y=936.584,z=-24.716},
+    {x=521.704,y=936.883,z=-25.308},
+    {x=516.472,y=937.452,z=-25.478},
+    {x=513.638,y=937.666,z=-26.788},
+    {x=511.577,y=938.456,z=-27.153},
+    {x=509.499,y=939.148,z=-27.514},
+    {x=510.837,y=941.865,z=-27.010},
+    {x=512.174,y=943.552,z=-26.603},
+    {x=514.332,y=944.851,z=-26.081},
+    {x=516.643,y=946.576,z=-25.490},
+    {x=519.032,y=948.165,z=-24.872},
+    {x=521.475,y=949.473,z=-24.228},
+    {x=522.205,y=952.358,z=-23.789},
+    {x=522.844,y=955.305,z=-23.549},
+    {x=523.484,y=958.250,z=-23.378},
+    {x=525.060,y=960.736,z=-23.051},
+    {x=524.608,y=963.650,z=-23.074},
+    {x=522.859,y=965.961,z=-23.337},
+    {x=520.759,y=968.061,z=-23.667},
+    {x=519.277,y=967.016,z=-23.949},
+    {x=522.129,y=967.150,z=-23.443},
+    {x=524.796,y=965.865,z=-23.030},
+    {x=527.508,y=966.772,z=-22.664},
+    {x=530.376,y=967.770,z=-22.278},
+    {x=533.305,y=967.923,z=-21.879},
+    {x=536.305,y=967.802,z=-21.468},
+    {x=539.022,y=966.955,z=-21.093},
+    {x=537.519,y=964.731,z=-21.287},
+    {x=536.041,y=963.197,z=-21.481},
+    {x=538.158,y=961.338,z=-21.182},
+    {x=541.054,y=960.790,z=-20.784},
+    {x=543.419,y=962.025,z=-20.467},
+    {x=541.244,y=963.193,z=-20.770},
+    {x=540.697,y=960.998,z=-20.834},
+    {x=543.289,y=960.091,z=-20.475},
+    {x=544.228,y=962.164,z=-20.358},
+    {x=542.131,y=964.261,z=-20.655},
+    {x=539.241,y=963.681,z=-21.046},
+    {x=536.430,y=962.973,z=-21.426},
+    {x=533.418,y=962.677,z=-21.836},
+    {x=530.412,y=962.385,z=-22.245},
+    {x=527.461,y=962.203,z=-22.647},
+    {x=526.177,y=964.700,z=-22.835},
+    {x=523.900,y=962.988,z=-23.212},
+    {x=523.296,y=960.309,z=-23.371},
+    {x=521.827,y=955.063,z=-23.578},
+    {x=520.807,y=952.417,z=-24.077},
+    {x=519.826,y=950.126,z=-24.511},
+    {x=518.170,y=948.755,z=-24.995},
+    {x=517.207,y=946.803,z=-25.364},
+    {x=516.824,y=944.712,z=-25.631},
+    {x=515.708,y=942.179,z=-26.077},
+    {x=514.184,y=940.123,z=-26.553},
+    {x=512.674,y=938.377,z=-26.951},
+    {x=511.176,y=936.546,z=-27.269},
+    {x=509.815,y=934.865,z=-27.584},
+    {x=508.352,y=933.067,z=-28.074},
+    {x=506.556,y=930.861,z=-28.676},
+    {x=504.709,y=928.591,z=-29.295},
+    {x=502.772,y=926.219,z=-29.356},
+    {x=500.612,y=924.060,z=-29.249},
+    {x=498.874,y=921.628,z=-29.491},
+    {x=497.153,y=919.180,z=-30.037},
+    {x=495.542,y=916.618,z=-30.350},
+    {x=494.120,y=913.965,z=-30.691},
+    {x=493.413,y=911.123,z=-30.792},
+    {x=492.765,y=908.157,z=-30.808},
+    {x=490.908,y=905.772,z=-30.670},
+    {x=489.192,y=903.309,z=-30.654},
+    {x=487.379,y=900.849,z=-30.629},
+    {x=485.613,y=898.349,z=-30.611},
+    {x=483.639,y=896.131,z=-30.558},
+    {x=481.909,y=893.647,z=-30.541},
+    {x=480.615,y=890.884,z=-30.435},
+    {x=480.146,y=887.946,z=-30.417},
+    {x=480.742,y=885.010,z=-30.463},
+    {x=482.816,y=883.000,z=-30.586},
+    {x=485.685,y=882.062,z=-30.687},
+    {x=487.814,y=880.120,z=-30.952},
+    {x=488.900,y=877.339,z=-31.246},
+    {x=489.053,y=874.330,z=-31.178},
+    {x=488.876,y=871.375,z=-31.188},
+    {x=488.781,y=868.302,z=-31.213},
+    {x=489.248,y=865.430,z=-30.679},
+    {x=490.223,y=862.625,z=-30.209},
+    {x=491.261,y=859.834,z=-29.955},
+    {x=492.466,y=856.976,z=-29.879},
+    {x=493.706,y=854.137,z=-29.821},
+    {x=495.082,y=851.515,z=-29.879},
+    {x=496.685,y=848.989,z=-29.698},
+    {x=499.013,y=846.987,z=-29.426},
+    {x=501.485,y=845.253,z=-29.268},
+    {x=503.455,y=843.008,z=-29.088},
+    {x=504.778,y=840.404,z=-28.327},
+    {x=506.095,y=837.752,z=-27.508},
+    {x=507.372,y=835.166,z=-26.590},
+    {x=508.785,y=832.646,z=-25.873},
+    {x=510.028,y=829.948,z=-25.097},
+    {x=510.623,y=826.987,z=-24.663},
+    {x=511.605,y=824.192,z=-24.488},
+    {x=513.191,y=821.672,z=-24.413},
+    {x=515.813,y=820.631,z=-24.628},
+    {x=518.420,y=821.652,z=-25.032},
+    {x=519.681,y=824.315,z=-25.444},
+    {x=521.962,y=825.646,z=-25.842},
+    {x=524.936,y=825.555,z=-26.177},
+    {x=527.592,y=824.417,z=-26.371},
+    {x=529.029,y=821.836,z=-26.479},
+    {x=529.598,y=819.026,z=-26.477},
+    {x=531.009,y=816.412,z=-26.601},
+    {x=532.247,y=813.677,z=-26.690},
+    {x=532.437,y=810.641,z=-26.478},
+    {x=532.086,y=807.808,z=-25.785},
+    {x=531.195,y=805.088,z=-24.649},
+    {x=530.148,y=802.670,z=-23.218},
+    {x=529.453,y=799.943,z=-22.363},
+    {x=529.117,y=797.382,z=-21.711},
+    {x=529.652,y=794.483,z=-21.160},
+    {x=531.652,y=792.510,z=-20.663},
+    {x=534.187,y=790.998,z=-20.374},
+    {x=536.789,y=789.444,z=-20.052},
+    {x=539.371,y=787.879,z=-19.732},
+    {x=541.881,y=786.287,z=-19.419},
+    {x=544.375,y=784.631,z=-19.105},
+    {x=546.856,y=782.985,z=-18.813},
+    {x=549.377,y=781.309,z=-18.555},
+    {x=551.832,y=779.641,z=-18.316},
+    {x=554.376,y=777.912,z=-18.077},
+    {x=556.866,y=776.219,z=-17.843},
+    {x=559.284,y=774.576,z=-17.561},
+    {x=561.735,y=772.857,z=-17.250},
+    {x=564.222,y=771.116,z=-16.935},
+    {x=565.630,y=770.102,z=-16.364},
+    {x=564.537,y=769.962,z=-16.864},
+    {x=562.181,y=771.406,z=-17.156},
+    {x=559.800,y=773.231,z=-17.463},
+    {x=557.443,y=774.986,z=-17.766},
+    {x=554.556,y=776.038,z=-18.059},
+    {x=551.773,y=777.170,z=-18.319},
+    {x=549.119,y=778.388,z=-18.568},
+    {x=546.589,y=779.978,z=-18.825},
+    {x=544.097,y=781.589,z=-19.080},
+    {x=541.481,y=782.810,z=-19.356},
+    {x=538.657,y=783.783,z=-19.684},
+    {x=536.281,y=784.927,z=-19.969},
+    {x=534.195,y=786.026,z=-20.223},
+    {x=531.708,y=787.323,z=-20.525},
+    {x=529.031,y=788.653,z=-20.829},
+    {x=526.725,y=789.807,z=-21.019},
+    {x=525.305,y=791.587,z=-21.069},
+    {x=523.367,y=792.595,z=-21.175},
+    {x=521.742,y=793.999,z=-21.267},
+    {x=520.923,y=794.904,z=-21.492},
+}
+-- ----- Named multi-route storage -----
+local recName = ''
+local minetex = false
+local lastMineKey, lastMineT = nil, 0
+local function isOreOccupied(x, y, z, charsList)
+    local ok, occ = pcall(function()
+        local chars = charsList or getAllChars()
+        for _, ped in ipairs(chars) do
+            if ped ~= PLAYER_PED and doesCharExist(ped) then
+                local cx, cy, cz = getCharCoordinates(ped)
+                if getDist(cx, cy, cz, x, y, z) < 5.0 then return true end
+            end
+        end
+        return false
+    end)
+    return ok and occ or false
+end
+local routeNameBuf
+pcall(function() routeNameBuf = imgui.ImBuffer(40) end)
+local function sanitizeName(n)
+    n = tostring(n or '')
+    n = n:gsub('[\\/:%*%?"<>|%c]', '')      -- strip illegal filename chars + control + '|'
+    n = n:gsub('^%s+', ''):gsub('%s+$', '')   -- trim
+    return n:sub(1, 40)
+end
+local function routeFileFor(name) return getWorkingDirectory() .. '\\config\\miner_route_' .. name .. '.dat' end
+local function routesList()
+    local t = {}
+    for n in (cfg.routes.list or ''):gmatch('[^|]+') do t[#t + 1] = n end
+    return t
+end
+local function routesSaveList(t) cfg.routes.list = table.concat(t, '|'); saveCfg() end
+local function loadRouteFile(name)
+    local fh = io.open(routeFileFor(name), 'r'); if not fh then return nil end
+    local t = {}
+    for line in fh:lines() do
+        local x, y, z = line:match('([%d%.%-]+)|([%d%.%-]+)|([%d%.%-]+)')
+        if x then t[#t + 1] = { x = tonumber(x), y = tonumber(y), z = tonumber(z) } end
+    end
+    fh:close()
+    return t
+end
+local function saveRouteAs(name, pts)
+    name = sanitizeName(name)
+    if name == '' or not pts or #pts < 2 then return false end
+    local fh = io.open(routeFileFor(name), 'w'); if not fh then return false end
+    for i = 1, #pts do fh:write(string.format('%.3f|%.3f|%.3f\n', pts[i].x, pts[i].y, pts[i].z)) end
+    fh:close()
+    local lst, found = routesList(), false
+    for _, n in ipairs(lst) do if n == name then found = true break end end
+    if not found then lst[#lst + 1] = name; routesSaveList(lst) end
+    MINE_ROUTE = pts
+    cfg.routes.active = name; saveCfg()
+    return true, name
+end
+local function selectRoute(name)
+    local t = loadRouteFile(name)
+    if t and #t > 1 then MINE_ROUTE = t; cfg.routes.active = name; saveCfg(); return true end
+    return false
+end
+local function deleteRoute(name)
+    os.remove(routeFileFor(name))
+    local lst, out = routesList(), {}
+    for _, n in ipairs(lst) do if n ~= name then out[#out + 1] = n end end
+    routesSaveList(out)
+    if cfg.routes.active == name then cfg.routes.active = ''; saveCfg() end
+end
+local function routeLoadActive()
+    local a = cfg.routes.active
+    if a and a ~= '' then
+        local t = loadRouteFile(a)
+        if t and #t > 1 then MINE_ROUTE = t end
+    end
+end
+local function uiRouteName()
+    local n = routeNameBuf and ffi.string(routeNameBuf.v) or ''
+    if n ~= '' then n = u8:decode(n) end   -- text typed in ImGui is UTF-8 -> CP1251
+    return sanitizeName(n)
+end
+-- Spatial grid index: cell size 4 units, merge threshold 2.0
+local GRID_CELL = 4
+local oreGrid   = {}
+local function gridCell(v) return floor(v / GRID_CELL) end
+local function gridAdd(k, x, y)
+    local cx, cy = gridCell(x), gridCell(y)
+    if not oreGrid[cx] then oreGrid[cx] = {} end
+    if not oreGrid[cx][cy] then oreGrid[cx][cy] = {} end
+    oreGrid[cx][cy][k] = true
+end
+-- Insert a new ore into DB + grid + counter in one place (keeps oreCount accurate)
+local function oreInsert(k, rec)
+    if oreDB[k] then return false end
+    oreDB[k] = rec
+    gridAdd(k, rec.x, rec.y)
+    oreCount = oreCount + 1
+    return true
+end
+local function oreKey(x, y, z)
+    local cx, cy = gridCell(x), gridCell(y)
+    for dx = -1, 1 do
+        local col = oreGrid[cx + dx]
+        if col then
+            for dy = -1, 1 do
+                local cell = col[cy + dy]
+                if cell then
+                    for k in pairs(cell) do
+                        local v = oreDB[k]
+                        if v and getDist(x, y, z, v.x, v.y, v.z) < 2.0 then
+                            return k
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return sfmt('%.1f_%.1f_%.1f', x, y, z)
+end
+-- Iterate ores within `radiusCells` grid cells around (px,py); calls fn(k, d).
+-- Each ore lives in exactly one cell, so no de-duplication is needed.
+local function forEachOreNear(px, py, radiusCells, fn)
+    local pcx, pcy = gridCell(px), gridCell(py)
+    for dx = -radiusCells, radiusCells do
+        local col = oreGrid[pcx + dx]
+        if col then
+            for dy = -radiusCells, radiusCells do
+                local cell = col[pcy + dy]
+                if cell then
+                    for k in pairs(cell) do
+                        local d = oreDB[k]
+                        if d then fn(k, d) end
+                    end
+                end
+            end
+        end
+    end
+end
+local function dbLoad()
+    local f = io.open(DB_FILE, 'r')
+    if not f then return end
+    for line in f:lines() do
+        local p = {}
+        for part in line:gmatch('[^|]+') do p[#p + 1] = tonumber(part) end
+        if p[1] and p[2] and p[3] and p[4] and p[5] then
+            local nx, ny, nz = p[1], p[2], p[3]
+            if oreLib.inMine(nx, ny, nz) then
+                local k = oreKey(nx, ny, nz)
+                local _tm = (p[8] == 1) and p[5] and (os.time() - p[5] < 1800) or false
+                oreInsert(k, { x=nx, y=ny, z=nz, ls=p[4], ct=p[5], type=p[6] or 0, locked = (p[7] == 1), timer = _tm })
+            end
+        end
+    end
+    f:close()
+end
+local function dbSave()
+    local f = io.open(DB_FILE, 'w')
+    if not f then return end
+    for k, d in pairs(oreDB) do
+        f:write(sfmt('%.3f|%.3f|%.3f|%d|%d|%d|%d|%d\n', d.x, d.y, d.z, d.ls or 0, d.ct or 0, d.type or 0, d.locked and 1 or 0, d.timer and 1 or 0))
+    end
+    f:close()
+end
+local function dbSaveDebounced()
+    dbSavePending = true
+end
+local function dbExport()
+    local t = os.date('*t')
+    local fname = sfmt('%s\\config\\miner_export_%04d%02d%02d_%02d%02d%02d.dat',
+        getWorkingDirectory(), t.year, t.month, t.day, t.hour, t.min, t.sec)
+    local f = io.open(fname, 'w')
+    if not f then
+        sampAddChatMessage('{FF4444}[Miner] ' .. u8:decode(u8'Не удалось создать файл экспорта.'), -1)
+        return
+    end
+    local count = 0
+    for k, d in pairs(oreDB) do
+        f:write(sfmt('%.3f|%.3f|%.3f|%d|%d|%d\n', d.x, d.y, d.z, d.ls or 0, d.ct or 0, d.type or 0))
+        count = count + 1
+    end
+    f:close()
+    sampAddChatMessage('{00FF00}[Miner] ' .. u8:decode(sfmt(u8'Экспортировано %d точек -> %s', count, fname)), -1)
+end
+local function dbImport(path)
+    local f = io.open(path, 'r')
+    if not f then
+        sampAddChatMessage('{FF4444}[Miner] ' .. u8:decode(u8'Файл не найден: ') .. tostring(path), -1)
+        return
+    end
+    local added = 0
+    for line in f:lines() do
+        local x,y,z,ls,ct,t = line:match('([%d%.%-]+)|([%d%.%-]+)|([%d%.%-]+)|(%d+)|(%d+)|(%d+)')
+        if x then
+            local nx, ny, nz = tonumber(x), tonumber(y), tonumber(z)
+            local k = oreKey(nx, ny, nz)
+            if oreInsert(k, { x=nx, y=ny, z=nz, ls=tonumber(ls), ct=tonumber(ct), type=tonumber(t) or 0 }) then
+                added = added + 1
+            end
+        end
+    end
+    f:close()
+    dbSave()
+    sampAddChatMessage('{00FF00}[Miner] ' .. u8:decode(sfmt(u8'Импортировано %d новых точек.', added)), -1)
+end
+-- ESP rendering helpers
+local font      = nil
+local fontSmall = nil
+local function applyDistAlpha(col, dist, minDist, maxDist)
+    local t     = mmax(0.0, mmin(1.0, (dist - minDist) / (maxDist - minDist)))
+    local alpha = floor(255 * (1.0 - t * 0.85))
+    local origA = band(rshift(col, 24), 0xFF)
+    local newA  = floor(origA * (alpha / 255))
+    return bor(lshift(newA, 24), band(col, 0x00FFFFFF))
+end
+-- renderDrawCircle is not a core MoonLoader function in all builds;
+-- emulate a circle with renderDrawPolygon (center x,y; size = diameter).
+local function drawCircle(x, y, r, col)
+    renderDrawPolygon(x, y, r * 2, r * 2, 24, 0.0, col)
+end
+local function drawEspMarker(sx, sy, col, txt, lineCol, drawLine, bsx, bsy, flashT, progress)
+    local r = band(rshift(col, 16), 0xFF)
+    local g = band(rshift(col, 8),  0xFF)
+    local b = band(col, 0xFF)
+    local a = band(rshift(col, 24), 0xFF)
+    local pulse    = (flashT and flashT > 0.0) and (0.5 + 0.5 * sin(flashT * pi * 6)) or 1.0
+    local markerR  = floor(7 + (flashT or 0.0) * 6)
+    local flashA   = floor(a * (0.6 + 0.4 * pulse))
+    local flashCol = bor(lshift(flashA, 24), band(col, 0x00FFFFFF))
+    local darkA    = floor(flashA * 0.5)
+    local borderCol = bor(
+        lshift(darkA, 24),
+        lshift(floor(r * 0.25), 16),
+        lshift(floor(g * 0.25), 8),
+        floor(b * 0.25)
+    )
+    drawCircle(sx, sy, markerR + 2, borderCol)
+    drawCircle(sx, sy, markerR, flashCol)
+    if txt and txt ~= '' then
+        local ctxt = u8:decode(txt)   -- render fonts need CP1251, not UTF-8
+        local tw = renderGetFontDrawTextLength(fontSmall, ctxt)
+        local th = renderGetFontDrawHeight(fontSmall)
+        local tx = sx - tw / 2
+        local ty = sy + markerR + 4
+        renderDrawBox(tx - 3, ty - 1, tw + 6, th + 2, 0xAA000000)
+        renderFontDrawText(fontSmall, ctxt, tx, ty, flashCol)
+        if progress then
+            local barW = mmax(tw + 6, 60)
+            local barH = 4
+            local bx   = sx - barW / 2
+            local by   = ty + th + 3
+            renderDrawBox(bx, by, barW, barH, 0xAA000000)
+            local fillA = band(rshift(flashCol, 24), 0xFF)
+            local fillCol = bor(lshift(fillA, 24), band(flashCol, 0x00FFFFFF))
+            renderDrawBox(bx, by, mmax(2, floor(barW * progress)), barH, fillCol)
+        end
+    end
+    if drawLine and bsx and bsy then
+        renderDrawLine(bsx, bsy, sx, sy, 1.5, lineCol)
+    end
+end
+-- Auto-route: pick best target ore key
+-- Priority: ready ore (ct==0) > ore that will be ready by the time we arrive > nearest respawning ore
+-- ============================================================
+-- Auto-respond: pick random phrase and send to /b
+-- ============================================================
+function sendRandomResponse()
+    if not ui.auto_respond.v then return end
+    local raw_msg = ffi.string(ui.auto_respond_text.v)
+    if raw_msg == '' then return end
+    local variants = {}
+    for variant in string.gmatch(raw_msg, '([^,]+)') do
+        variant = variant:gsub('^%s*(.-)%s*$', '%1')
+        if variant ~= '' then
+            table.insert(variants, variant)
+        end
+    end
+    if #variants > 0 then
+        local chosen = variants[math.random(1, #variants)]
+        local decoded = u8:decode(chosen)
+        sampSendChat('/b ' .. decoded)
+        lastAutoRespondTime = osclock()
+    end
+end
+function imgui.OnDrawFrame()
+    if not ui.window.v then return end
+    if not themeApplied then themeApplied = true; applyTheme() end
+    imgui.ShowCursor = true
+    imgui.SetNextWindowSize(imgui.ImVec2(680, 560), imgui.Cond.FirstUseEver)
+    imgui.SetNextWindowPos(imgui.ImVec2(200, 200), imgui.Cond.FirstUseEver)
+    imgui.Begin(u8'Ultimate Miner##mainwnd', ui.window, imgui.WindowFlags.NoCollapse)
+    -- ===== Premium Header =====
+    local ww = imgui.GetWindowWidth()
+    imgui.SetCursorPosX(16)
+    imgui.PushStyleColor(imgui.Col.Text, NEON1)
+    imgui.Text(u8'ULTIMATE MINER')
+    imgui.PopStyleColor()
+    imgui.SameLine()
+    imgui.TextColored(imgui.ImVec4(0.35, 0.40, 0.50, 1.00), 'v2.1')
+    imgui.SameLine()
+    imgui.SetCursorPosX(ww - 180)
+    imgui.TextColored(NEON2, sfmt(u8'Точек в базе: %d', oreCount))
+    -- Gradient separator
+    imgui.Spacing()
+    imgui.PushStyleColor(imgui.Col.Separator, imgui.ImVec4(0.05, 0.85, 1.00, 0.40))
+    imgui.Separator()
+    imgui.PopStyleColor()
+    imgui.Spacing()
+    -- Tab bar
+    drawTabs()
+    imgui.Spacing()
+    imgui.PushStyleColor(imgui.Col.Separator, imgui.ImVec4(0.61, 0.35, 1.00, 0.30))
+    imgui.Separator()
+    imgui.PopStyleColor()
+    imgui.Spacing()
+    -- ===== Tab Content =====
+    if activeTab == 1 then
+        -- ===== Основное =====
+        if uiToggle(u8'Бег CJ', ui.cjrun)                    then cfg.main.cjrun     = ui.cjrun.v;     saveCfg() end
+        if uiToggle(u8'Бесконечный бег', ui.infrun)          then cfg.main.infrun    = ui.infrun.v;    saveCfg() end
+        if uiToggle(u8'Анти-падение', ui.antifail)           then cfg.main.antifail  = ui.antifail.v;  saveCfg() end
+        if uiToggle(u8'Авто-выкапывание (ALT)', ui.automine) then cfg.main.automine  = ui.automine.v;  saveCfg() end
+        if uiToggle(u8'Фаст Волк (свой бег)', ui.fastwalk)   then cfg.main.fastwalk  = ui.fastwalk.v;  saveCfg() end
+        if ui.fastwalk.v then
+            imgui.Spacing()
+            imgui.PushItemWidth(200)
+            if imgui.SliderFloat(u8'Скорость бега', ui.walkspeed, 1.0, 3.0, '%.2fx') then
+                cfg.main.walkspeed = ui.walkspeed.v; saveCfg()
+            end
+            imgui.PopItemWidth()
+        end
+    elseif activeTab == 2 then
+        -- ===== ESP =====
+        if uiToggle(u8'Обычный РВХ (150м)', ui.esp_basic) then cfg.main.esp_basic = ui.esp_basic.v; saveCfg() end
+        if uiToggle(u8'Умный спавн РВХ', ui.esp_smart)    then cfg.adv.esp_smart  = ui.esp_smart.v;  saveCfg() end
+        imgui.TextWrapped(u8'Умный РВХ показывает таймеры спавна руды даже вне зоны прорисовки.')
+        imgui.Spacing()
+        if uiToggle(u8'Трассеры до руды (линии)', ui.render_lines) then cfg.main.render_lines = ui.render_lines.v; saveCfg() end
+        if uiToggle(u8'Статистика руд (HUD)', ui.stats)            then cfg.main.stats        = ui.stats.v;        saveCfg() end
+        imgui.Spacing()
+        imgui.PushItemWidth(130)
+        if imgui.InputInt(u8'Спавн таймер (сек)', ui.spawn_time) then cfg.main.spawn_time = ui.spawn_time.v; saveCfg() end
+        imgui.PopItemWidth()
+    elseif activeTab == 3 then
+        -- ===== Авто =====
+        if uiToggle(u8'Авто-маршрут', ui.autoroute) then cfg.adv.autoroute = ui.autoroute.v; saveCfg() end
+        imgui.TextWrapped(u8'Сам бегает к готовой руде (или встаёт под ту, что вот-вот появится). Копание оставь на Авто-выкапывание.')
+        imgui.Spacing()
+        imgui.Separator()
+        imgui.Spacing()
+        if uiToggle(u8'Авто-выкапывание (ALT)', ui.automine) then cfg.main.automine = ui.automine.v; saveCfg() end
+        imgui.TextWrapped(u8'Авто-копает руду рядом, имитируя нажатие ALT.')
+        imgui.Spacing(); imgui.Separator(); imgui.Spacing()
+        local an = (cfg.routes.active ~= '' and u8(cfg.routes.active)) or u8'стандартный'
+        imgui.TextColored(NEON1, sfmt(u8'Активный маршрут: %s (%d точек)', an, #MINE_ROUTE))
+        imgui.TextDisabled(u8'Запись, выбор и удаление маршрутов — на вкладке "Маршруты".')
+    elseif activeTab == 4 then
+        -- ===== База =====
+        imgui.TextColored(NEON1, sfmt(u8'Точек в базе: %d', oreCount))
+        imgui.TextColored(NEON2, sfmt(u8'Модели руды: %s', oreLib.str()))
+        imgui.TextDisabled(u8'Новую модель можно добавить в чате: /oreadd <номер> (или она определится сама при добыче).')
+        imgui.Spacing()
+        if imgui.Button(u8'Экспорт базы', imgui.ImVec2(205, 30)) then dbExport() end
+        imgui.SameLine()
+        if imgui.Button(u8'Импорт (слияние)', imgui.ImVec2(205, 30)) then
+            dbImport(getWorkingDirectory() .. '\\config\\miner_import.dat')
+        end
+        imgui.Spacing()
+        imgui.TextDisabled(u8'Для импорта положи файл в config\\miner_import.dat')
+    elseif activeTab == 5 then
+        -- ===== Таймер (авто-калибровка) =====
+        if spawnSamples.count > 0 then
+            local avg = floor(spawnSamples.sum / spawnSamples.count)
+            imgui.Text(sfmt(u8'Замеров: %d    Среднее: %dс    Текущий: %dс',
+                spawnSamples.count, avg, cfg.main.spawn_time))
+            imgui.Spacing()
+            imgui.ProgressBar(mmin(1.0, spawnSamples.count / 3), imgui.ImVec2(-1, 18),
+                sfmt('%d/3', spawnSamples.count))
+            imgui.Spacing()
+            if spawnSamples.count >= 3 then
+                imgui.TextColored(COL_OK, u8'Таймер откалиброван автоматически')
+            else
+                imgui.TextColored(NEON2, u8'Накапливаем замеры...')
+            end
+        else
+            imgui.TextDisabled(u8'Нет замеров. Играй — скрипт сам замеряет время респавна.')
+        end
+        imgui.Spacing()
+        if imgui.Button(u8'Сбросить замеры', imgui.ImVec2(-1, 26)) then
+            spawnSamples.sum   = 0
+            spawnSamples.count = 0
+        end
+    elseif activeTab == 6 then
+        -- ===== Доход =====
+        imgui.TextWrapped(u8'Задай цену за 1 шт. каждого типа руды. Доход считается из добытого за сессию.')
+        imgui.Spacing()
+        imgui.PushItemWidth(140)
+        if imgui.InputInt(u8'Камень',  ui.p_stone)  then cfg.price.stone  = ui.p_stone.v;  saveCfg() end
+        if imgui.InputInt(u8'Бронза',  ui.p_bronze) then cfg.price.bronze = ui.p_bronze.v; saveCfg() end
+        if imgui.InputInt(u8'Серебро', ui.p_silver) then cfg.price.silver = ui.p_silver.v; saveCfg() end
+        if imgui.InputInt(u8'Золото',  ui.p_gold)   then cfg.price.gold   = ui.p_gold.v;   saveCfg() end
+        if imgui.InputInt(u8'Металл',  ui.p_metal)  then cfg.price.metal  = ui.p_metal.v;  saveCfg() end
+        imgui.PopItemWidth()
+        imgui.Spacing(); imgui.Separator(); imgui.Spacing()
+        local pr = { cfg.price.stone, cfg.price.bronze, cfg.price.silver, cfg.price.gold, cfg.price.metal }
+        local income, total = 0, 0
+        for i = 1, 5 do
+            local m = _G.minedStats[i] or 0
+            total  = total + m
+            income = income + m * (pr[i] or 0)
+        end
+        local hrs = mmax(0.0167, (osclock() - sessionStart) / 3600.0)
+        imgui.TextColored(NEON1, sfmt(u8'Доход за сессию: %d', income))
+        imgui.TextColored(NEON2, sfmt(u8'Доход в час: %.0f', income / hrs))
+        imgui.TextDisabled(sfmt(u8'Добыто всего: %d шт.', total))
+    elseif activeTab == 7 then
+        -- ===== Маршруты =====
+        local an = (cfg.routes.active ~= '' and u8(cfg.routes.active)) or u8'стандартный'
+        imgui.TextColored(NEON1, sfmt(u8'Активный: %s  (%d точек)', an, #MINE_ROUTE))
+        imgui.Spacing()
+        if recording then
+            imgui.TextColored(NEON2, sfmt(u8'ЗАПИСЬ... точек: %d', #recRoute))
+            if imgui.Button(u8'Остановить и сохранить', imgui.ImVec2(-1, 30)) then
+                recording = false
+                local nm = uiRouteName()
+                if nm == '' then nm = u8:decode(u8'маршрут') .. tostring(#routesList() + 1) end
+                if #recRoute > 1 and saveRouteAs(nm, recRoute) then
+                    sampAddChatMessage(u8:decode(u8'{00FF00}[Miner] Маршрут сохранён: ') .. nm .. u8:decode(sfmt(u8' (%d точек)', #recRoute)), -1)
+                else
+                    sampAddChatMessage(u8:decode(u8'{FF4444}[Miner] Мало точек, маршрут не сохранён'), -1)
+                end
+            end
+        else
+            if routeNameBuf then
+                imgui.Text(u8'Имя нового маршрута:')
+                imgui.PushItemWidth(-1)
+                pcall(imgui.InputText, '##rname', routeNameBuf)
+                imgui.PopItemWidth()
+            end
+            if imgui.Button(u8'Записать маршрут', imgui.ImVec2(-1, 30)) then
+                recRoute = {}; recording = true
+                sampAddChatMessage(u8:decode(u8'{00FFFF}[Miner] Запись маршрута началась. Пробеги круг и нажми "Остановить и сохранить".'), -1)
+            end
+            imgui.TextDisabled(u8'Имя можно задать в чате: /minerec имя  (стоп: /minerec)')
+        end
+        imgui.Spacing(); imgui.Separator(); imgui.Spacing()
+        imgui.TextColored(NEON1, u8'Сохранённые маршруты:')
+        imgui.Spacing()
+        local lst = routesList()
+        if #lst == 0 then
+            imgui.TextDisabled(u8'Пока нет. Запиши первый маршрут выше.')
+        else
+            for i = 1, #lst do
+                local nm = lst[i]
+                local isAct = (cfg.routes.active == nm)
+                if isAct then
+                    imgui.PushStyleColor(imgui.Col.Button, NEON2)
+                    imgui.PushStyleColor(imgui.Col.ButtonHovered, NEON2)
+                    imgui.PushStyleColor(imgui.Col.ButtonActive, NEON2)
+                end
+                if imgui.Button(((isAct and u8'> ' or '') .. u8(nm)) .. '##sel' .. i, imgui.ImVec2(-66, 26)) then
+                    selectRoute(nm)
+                end
+                if isAct then imgui.PopStyleColor(3) end
+                imgui.SameLine()
+                if imgui.Button('X##del' .. i, imgui.ImVec2(54, 26)) then
+                    deleteRoute(nm)
+                end
+            end
+        end
+    elseif activeTab == 8 then
+        -- ===== Авто-ответ =====
+        imgui.TextColored(NEON1, u8'Авто-ответ в /b чат')
+        imgui.Spacing()
+        if uiToggle(u8'Включить авто-ответ', ui.auto_respond) then
+            cfg.auto.auto_respond = ui.auto_respond.v
+            saveCfg()
+        end
+        imgui.Spacing()
+        if ui.auto_respond.v then
+            imgui.TextColored(COL_OK, u8'Статус: Активен')
+        else
+            imgui.TextColored(COL_DIM, u8'Статус: Отключен')
+        end
+        imgui.Spacing()
+        imgui.PushStyleColor(imgui.Col.Separator, imgui.ImVec4(0.05, 0.85, 1.00, 0.20))
+        imgui.Separator()
+        imgui.PopStyleColor()
+        imgui.Spacing()
+        imgui.TextColored(NEON2, u8'Фразы для ответа:')
+        imgui.Spacing()
+        imgui.PushItemWidth(-1)
+        imgui.TextDisabled(u8'Пример: Я тут, да здесь...')
+        if imgui.InputText('##auto_resp_str', ui.auto_respond_text) then
+            local raw = ffi.string(ui.auto_respond_text.v)
+            cfg.auto.auto_respond_text = u8:decode(raw)
+            saveCfg()
+        end
+        imgui.PopItemWidth()
+        imgui.Spacing()
+        imgui.TextColored(COL_DIM, u8'Укажите варианты через запятую,')
+        imgui.TextColored(COL_DIM, u8'бот выберет один случайно.')
+        imgui.Spacing()
+        imgui.PushStyleColor(imgui.Col.Separator, imgui.ImVec4(0.05, 0.85, 1.00, 0.20))
+        imgui.Separator()
+        imgui.PopStyleColor()
+        imgui.Spacing()
+        imgui.TextColored(NEON2, u8'Настройки:')
+        imgui.Spacing()
+        imgui.PushItemWidth(200)
+        if imgui.SliderInt(u8'Задержка (сек)##autodelay', ui.auto_respond_delay, 1, 15) then
+            cfg.auto.auto_respond_delay = ui.auto_respond_delay.v
+            autoRespondCooldown = ui.auto_respond_delay.v
+            saveCfg()
+        end
+        imgui.PopItemWidth()
+        imgui.Spacing()
+        imgui.PushStyleColor(imgui.Col.Separator, imgui.ImVec4(0.05, 0.85, 1.00, 0.20))
+        imgui.Separator()
+        imgui.PopStyleColor()
+        imgui.Spacing()
+        imgui.PushStyleColor(imgui.Col.Button, imgui.ImVec4(0.00, 0.55, 0.75, 1.00))
+        imgui.PushStyleColor(imgui.Col.ButtonHovered, imgui.ImVec4(0.05, 0.70, 0.90, 1.00))
+        imgui.PushStyleColor(imgui.Col.ButtonActive, imgui.ImVec4(0.05, 0.85, 1.00, 1.00))
+        if imgui.Button(u8'Отправить сейчас##mansend', imgui.ImVec2(-1, 32)) then
+            sendRandomResponse()
+        end
+        imgui.PopStyleColor(3)
+        imgui.Spacing()
+        imgui.TextColored(COL_DIM, u8'Авто-ответ срабатывает при')
+        imgui.TextColored(COL_DIM, u8'входящем сообщении в /b чат.')
+    end
+    imgui.End()
+end
+_G.minedStats = _G.minedStats or { [0]=0, [1]=0, [2]=0, [3]=0, [4]=0, [5]=0 }
+local WALK_ANIMS = {
+    {'PED', 'WALK_player'}, {'PED', 'WALK_civi'}, {'PED', 'WALK_fat'}, {'PED', 'WALK_old'},
+    {'PED', 'WALK_armed'}, {'PED', 'WALK_start'}, {'PED', 'RUN_player'}, {'PED', 'RUN_civi'},
+    {'PED', 'RUN_fat'}, {'PED', 'RUN_old'}, {'PED', 'RUN_armed'}, {'PED', 'sprint_civi'},
+    {'PED', 'sprint_panic'}, {'PED', 'JOG_playerA'}, {'PED', 'WOMAN_walksexy'},
+    {'PED', 'WOMAN_walkshop'}, {'PED', 'WOMAN_runsexy'}, {'PED', 'WOMAN_runfat'},
+}
+-- Draw a single ore's ESP. Defined once (not per-frame) to avoid closure allocations.
+local function drawOreEsp(k, d, px, py, pz, now)
+    local dist = getDist(px, py, pz, d.x, d.y, d.z)
+    if dist >= 150.0 then return end
+    local dtype   = d.type or 0
+    local active  = (d.active == true)
+    local tag     = oreTypeTag[dtype] or u8'Руда'
+    local baseCol = oreTypeColor[dtype] or 0xFFFFFFFF
+    local spawnT  = tonumber(cfg.main.spawn_time) or 380
+    local timeSince = (not active) and (d.ct and d.ct > 0) and (now - d.ct) or 0
+    local remain    = (not active) and (spawnT - timeSince) or 0
+    local timerKnown = (not active) and (d.timer == true) and d.ct and d.ct > 0
+    local drawIt, txt, col, lineCol, drawLine, progress = false, '', 0xFFFFFFFF, 0xFFFFFFFF, false, nil
+    if active then
+        if ui.esp_basic.v or ui.esp_smart.v then
+            drawIt = true
+            txt    = sfmt('%s [%.0fm]', tag, dist)
+            col    = applyDistAlpha(baseCol, dist, 5.0, 150.0)
+            if ui.render_lines.v then
+                drawLine = true
+                lineCol  = applyDistAlpha(0xFF00FF00, dist, 5.0, 150.0)
+            end
+        end
+    elseif ui.esp_smart.v then
+        -- Точки спавна. Таймер показываем ТОЛЬКО если руду добыли (d.timer == true).
+        if timerKnown and remain > -60 then
+            drawIt = true
+            local rawProgress = mmax(0.0, mmin(1.0, 1.0 - remain / spawnT))
+            if remain > 60 then
+                col = applyDistAlpha(0xAAFFFFFF, dist, 5.0, 150.0)
+            elseif remain > 15 then
+                col = applyDistAlpha(0xAAFFFF00, dist, 5.0, 150.0)
+            elseif remain > 0 then
+                col = applyDistAlpha(0xAAAA00FF, dist, 5.0, 150.0)
+            else
+                col = applyDistAlpha(0xAAFF0000, dist, 5.0, 150.0)
+                rawProgress = 1.0
+            end
+            txt = sfmt('%s: спавн %dс [%.0fm]', tag, mmax(0, floor(remain)), dist)
+            progress = rawProgress
+            if ui.render_lines.v then
+                drawLine = true
+                lineCol  = col
+            end
+        else
+            drawIt = true
+            col = applyDistAlpha(0x66CCCCCC, dist, 5.0, 150.0)
+            txt = sfmt('%s [%.0fm]', u8'точка спавна', dist)
+        end
+    end
+    if not drawIt then return end
+    local sx, sy
+    if isPointOnScreen(d.x, d.y, d.z, 0.0) then
+        sx, sy = convert3DCoordsToScreen(d.x, d.y, d.z)
+    end
+    if not sx and drawLine then
+        local cx, cy, cz = getActiveCameraCoordinates()
+        local tx, ty, tz = getActiveCameraPointAt()
+        local fx, fy, fz = tx-cx, ty-cy, tz-cz
+        local dx, dy, dz = d.x-cx, d.y-cy, d.z-cz
+        local dot = fx*dx + fy*dy + fz*dz
+        if dot > 0.1 then
+            local fLen = sqrt(fx*fx + fy*fy + fz*fz)
+            fx, fy, fz = fx/fLen, fy/fLen, fz/fLen
+            local rx2, ry2 = fy, -fx
+            local rLen = sqrt(rx2*rx2 + ry2*ry2)
+            rx2, ry2 = rx2/rLen, ry2/rLen
+            local ux, uy, uz = ry2*fz, -rx2*fz, rx2*fy - ry2*fx
+            local projF = fx*dx + fy*dy + fz*dz
+            local projR = rx2*dx + ry2*dy
+            local projU = ux*dx + uy*dy + uz*dz
+            local resX, resY = getScreenResolution()
+            local tanH   = math.tan(70.0 * pi / 360.0)
+            local aspect = resX / resY
+            sx = resX/2.0 + (projR / (projF * tanH * aspect)) * (resX/2.0)
+            sy = resY/2.0 - (projU / (projF * tanH)) * (resY/2.0)
+        end
+    end
+    if sx and sy then
+        local bsx, bsy
+        if drawLine then
+            bsx, bsy = convert3DCoordsToScreen(px, py, pz - 1.0)
+        end
+        local flashT = 0.0
+        local ft = oreSpawnFlash[k]
+        if ft then
+            local elapsed = osclock() - ft
+            if elapsed < 1.5 then
+                flashT = 1.0 - elapsed / 1.5
+            else
+                oreSpawnFlash[k] = nil
+            end
+        end
+        drawEspMarker(sx, sy, col, txt, lineCol, drawLine, bsx, bsy, flashT, progress)
+    end
+end
+function main()
+    while not isSampAvailable() do wait(0) end
+    font      = renderCreateFont('Arial', 10, 5)
+    fontSmall = renderCreateFont('Arial', 9, 5)
+    sampRegisterChatCommand('miner', function() ui.window.v = not ui.window.v; imgui.ShowCursor = ui.window.v end)
+    sampRegisterChatCommand('mine', function()
+        local on = not (ui.autoroute.v and ui.automine.v)
+        ui.autoroute.v = on; ui.automine.v = on
+        cfg.adv.autoroute = on; cfg.main.automine = on; saveCfg()
+        if on then ui.bot_paused = false end
+        if on then
+            sampAddChatMessage(u8:decode(u8'{00FF00}[Miner] Шахта ВКЛ: бег по кругу + авто-ALT. /bot - пауза, /miner - меню.'), -1)
+        else
+            sampAddChatMessage(u8:decode(u8'{FFAA00}[Miner] Шахта ВЫКЛ.'), -1)
+        end
+    end)
+    sampRegisterChatCommand('bot', function()
+        ui.bot_paused = not ui.bot_paused
+        if ui.bot_paused then
+            sampAddChatMessage(u8:decode(u8'{FFAA00}[Miner] Пауза - движение остановлено. /bot - продолжить.'), -1)
+        else
+            sampAddChatMessage(u8:decode(u8'{00FF00}[Miner] Продолжаю.'), -1)
+        end
+    end)
+    sampRegisterChatCommand('status', function()
+        local line = sfmt(u8'[Miner] шахта: %s | пауза: %s | модели руды: %s | точек в базе: %d',
+            (ui.autoroute.v and not ui.bot_paused) and u8'ВКЛ' or u8'ВЫКЛ',
+            ui.bot_paused and u8'ДА' or u8'НЕТ',
+            oreLib.str(), oreCount)
+        sampAddChatMessage(u8:decode(line), -1)
+    end)
+    sampRegisterChatCommand('oreadd', function(arg)
+        local m = tonumber(tostring(arg or ''):match('%d+') or '')
+        if m and oreLib.add(m) then
+            sampAddChatMessage(u8:decode(sfmt(u8'{00FF00}[Miner] Модель руды %d добавлена. Модели: %s', m, oreLib.str())), -1)
+        elseif m and oreLib.isOre(m) then
+            sampAddChatMessage(u8:decode(sfmt(u8'{AAAAAA}[Miner] Модель %d уже в списке: %s', m, oreLib.str())), -1)
+        else
+            sampAddChatMessage(u8:decode(u8'{FF4444}[Miner] Использование: /oreadd 19906'), -1)
+        end
+    end)
+    sampRegisterChatCommand('hospadd', function()
+        local x, y, z = getCharCoordinates(PLAYER_PED)
+        if oreLib.hosp.add(x, y, z) then
+            sampAddChatMessage(u8:decode(u8'{00FF00}[Miner] Точка больницы добавлена (радиус ') .. tostring(tonumber(cfg.main.hospital_radius) or 12) .. ')', -1)
+        else
+            sampAddChatMessage(u8:decode(u8'{AAAAAA}[Miner] Точка больницы уже есть рядом.'), -1)
+        end
+    end)
+    sampRegisterChatCommand('minetex', function()
+        minetex = not minetex
+        if minetex then
+            sampAddChatMessage(u8:decode(u8'{00FFFF}[Miner] Отладка текстур ВКЛ — подойди к руде, имена текстур появятся в чате.'), -1)
+        else
+            sampAddChatMessage(u8:decode(u8'{AAAAAA}[Miner] Отладка текстур ВЫКЛ'), -1)
+        end
+    end)
+    sampRegisterChatCommand('minerec', function(arg)
+        arg = sanitizeName(arg or '')
+        if recording then
+            recording = false
+            local nm = (arg ~= '' and arg) or (recName ~= '' and recName) or (u8:decode(u8'маршрут') .. tostring(#routesList() + 1))
+            if #recRoute > 1 then
+                local ok, saved = saveRouteAs(nm, recRoute)
+                if ok then
+                    sampAddChatMessage(u8:decode(u8'{00FF00}[Miner] Маршрут сохранён: ') .. saved .. u8:decode(sfmt(u8' (%d точек)', #recRoute)), -1)
+                else
+                    sampAddChatMessage(u8:decode(u8'{FF4444}[Miner] Не удалось сохранить маршрут'), -1)
+                end
+            else
+                sampAddChatMessage(u8:decode(u8'{FF4444}[Miner] Мало точек, маршрут не сохранён'), -1)
+            end
+        else
+            recRoute = {}; recName = arg; recording = true
+            sampAddChatMessage(u8:decode(u8'{00FFFF}[Miner] Запись ВКЛ. Пробеги круг и введи /minerec для сохранения.'), -1)
+        end
+    end)
+    dbLoad()
+    routeLoadActive()
+    if cfg.routes.list == '' then saveRouteAs('вся шахта', MINE_ROUTE) end
+    if ui.cjrun.v  then setAnimGroupForChar(PLAYER_PED, 'PLAYER') end
+    if ui.infrun.v then memory.setint8(0xB7CEE4, 1) end
+    do
+        local lf = io.open(getWorkingDirectory() .. '\\config\\ai_log.txt', 'w')
+        if lf then lf:write(''); lf:close() end
+    end
+    -- Background DB thread
+    lua_thread.create(function()
+        local nearTrack = {}
+        local prevPx, prevPy = nil, nil
+        local prevMining = false
+        local sfmt = string.format
+        while true do
+            wait(500)
+            local pool = getObjectPool()
+            local curNear = {}
+            local ppx, ppy, ppz = getCharCoordinates(PLAYER_PED)
+            local playerAlive = not isCharDead(PLAYER_PED)
+            local still = prevPx ~= nil and (abs(ppx - prevPx) + abs(ppy - prevPy)) < 1.2
+            local miningNow = isCharPlayingAnim(PLAYER_PED, 'BOMBER_plant')
+            local activeNow = {}
+            if pool then
+                for i = 0, pool.nSize - 1 do
+                    if band(pool.byteMap[i].nValue, 0x80) == 0 then
+                        local ptr = pool.pObjects + i * 0x19C
+                        local ent = ffi.cast('CEntityMin*', ptr)
+                        local model = ent.nModelIndex
+                        local x, y, z = getObjectPosition(ptr)
+                        if x ~= 0 then
+                            if oreLib.isOre(model) then
+                                if oreLib.inMine(x, y, z) then
+                                    local k = oreKey(x, y, z)
+                                    if not oreInsert(k, { x=x, y=y, z=z, ls=ostime(), ct=0, type=0 }) then
+                                        -- координаты существующей точки не трогаем: камни кластера разбросаны вокруг центра
+                                    end
+                                    activeNow[k] = true
+                                    curNear[sfmt('%.1f|%.1f|%.1f', x, y, z)] = model
+                                end
+                            elseif model == 19300 and oreLib.inMine(x, y, z) and oreLib.isMarkerPos(x, y, z) then
+                                -- 19300 (blankmodel) — невидимая метка точки месторождения (НЕ руда):
+                                -- только заводим/уточняем точку в базе, активность не выставляем.
+                                local k = oreKey(x, y, z)
+                                if not oreInsert(k, { x=x, y=y, z=z, ls=ostime(), ct=0, type=0 }) then
+                                    local od = oreDB[k]
+                                    if od then od.x, od.y, od.z = x, y, z end
+                                end
+                            elseif playerAlive then
+                                local dx, dy = x - ppx, y - ppy
+                                if dx*dx + dy*dy < 12.25 and abs(z - ppz) < 2.5 then
+                                    curNear[sfmt('%.1f|%.1f|%.1f', x, y, z)] = model
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+            -- Авто-определение модели руды: игрок стоял рядом, играла анимация добычи, объект исчез -> запоминаем модель
+            if still and playerAlive and (miningNow or prevMining) and oreLib.learnEnabled() and next(nearTrack) ~= nil then
+                for key, model in pairs(nearTrack) do
+                    if curNear[key] == nil and not oreLib.isOre(model) then
+                        local tx, ty, tz = key:match('([%d%.%-]+)|([%d%.%-]+)|([%d%.%-]+)')
+                        tx, ty, tz = tonumber(tx), tonumber(ty), tonumber(tz)
+                        if tx and ty and tz then
+                            local ddx, ddy = tx - ppx, ty - ppy
+                            if ddx*ddx + ddy*ddy < 16.0 and abs(tz - ppz) < 3.0 then
+                                if oreLib.add(model) then
+                                    sampAddChatMessage(u8:decode(u8'{00FF00}[Miner] Руда определена: модель ') .. tostring(model) .. u8:decode(u8' (ore_models: ') .. oreLib.str() .. ')', -1)
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+            nearTrack = curNear
+            prevPx, prevPy = ppx, ppy
+            prevMining = miningNow
+            -- Активные руды — по фактическому наличию объекта в пуле (activeNow).
+            -- d.active — есть ли руда сейчас; d.timer — таймер спавна только для реально добытой руды.
+            local px, py, pz = getCharCoordinates(PLAYER_PED)
+            local changed = false
+            local nowS = ostime()
+            for k, d in pairs(oreDB) do
+                local distToOre = getDist(px, py, pz, d.x, d.y, d.z)
+                if distToOre < 230.0 then
+                    local isActive = activeNow[k] or false
+                    local wasActive = d.active
+                    d.active = isActive
+                    if isActive then
+                        d.ls = nowS
+                        if d.ct ~= 0 then
+                            local wasMined = (d.timer == true)
+                            local realInterval = nowS - d.ct
+                            if wasMined and realInterval > 30 and realInterval < 1200 then
+                                spawnSamples.sum   = spawnSamples.sum + realInterval
+                                spawnSamples.count = spawnSamples.count + 1
+                                if spawnSamples.count >= 3 then
+                                    local avg = floor(spawnSamples.sum / spawnSamples.count)
+                                    if abs(avg - cfg.main.spawn_time) > 5 then
+                                        cfg.main.spawn_time  = avg
+                                        ui.spawn_time.v      = avg
+                                        saveCfg()
+                                    end
+                                end
+                            end
+                            d.ct = 0
+                            oreSpawnFlash[k] = osclock()
+                            changed = true
+                        end
+                        if d.timer then d.timer = false; changed = true end
+                    else
+                        if wasActive == true then
+                            d.ct = nowS          -- только что добыли: запускаем таймер спавна
+                            d.timer = true
+                            changed = true
+                        elseif d.ct == 0 then
+                            d.ct = nowS          -- впервые видим пустую точку: без таймера до первой добычи
+                            d.timer = false
+                            changed = true
+                        end
+                    end
+                else
+                    d.active = false
+                end
+            end
+            -- Debounced disk write: at most once every 5s instead of on every change.
+            if changed then dbSaveDebounced() end
+            if dbSavePending and (osclock() - lastDbSaveTime) > 5.0 then
+                dbSave()
+                lastDbSaveTime = osclock()
+                dbSavePending  = false
+            end
+        end
+    end)
+    -- Auto-Mine Thread
+    lua_thread.create(function()
+        local lastMine = 0
+        while true do
+            wait(50)
+            if ui.automine.v and not ui.autoroute.v and not ui.bot_paused and not isCharDead(PLAYER_PED) and not isCharInAnyCar(PLAYER_PED) then
+                local px, py, pz = getCharCoordinates(PLAYER_PED)
+                -- Only scan the grid cells around the player (ore must be < 3m).
+                local near = false
+                local pcx, pcy = gridCell(px), gridCell(py)
+                for dx = -1, 1 do
+                    local col = oreGrid[pcx + dx]
+                    if col then
+                        for dy = -1, 1 do
+                            local cell = col[pcy + dy]
+                            if cell then
+                                for k in pairs(cell) do
+                                    local d = oreDB[k]
+                                    if d and d.active == true and getDist(px, py, pz, d.x, d.y, d.z) < 3.0 then
+                                        near = true
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+                local now     = osclock()
+                local trigger = near and (now - lastMine) > 1.2
+                local sx, sy, sz = getCharVelocity(PLAYER_PED)
+                local speed      = sqrt(sx*sx + sy*sy)
+                if trigger and speed < 0.05 and not isCharPlayingAnim(PLAYER_PED, 'BOMBER_plant') then
+                    setGameKeyState(21, 255)
+                    setVirtualKeyDown(18, true)
+                    wait(100)
+                    setVirtualKeyDown(18, false)
+                    lastMine = osclock()
+                end
+            end
+        end
+    end)
+    -- Auto-Route Thread (HYBRID: follow patrol route + detour to ready ores; raycast "eyes")
+    lua_thread.create(function()
+        local DETOUR_RADIUS = 85.0   -- divert to a ready ore within this range of us
+        local ROUTE_ARRIVE  = 3.0    -- waypoint "reached" distance
+        local PROBE         = 2.4    -- "eyes" look-ahead distance (m)
+        -- ---- camera-steer running ----
+        local curAngle, tgtAngle, camActive = 0.0, 0.0, false
+        local detourKey = nil
+        local function setTargetAngle(a)
+            tgtAngle = a
+            while tgtAngle > 360 do tgtAngle = tgtAngle - 360 end
+            while tgtAngle < 0   do tgtAngle = tgtAngle + 360 end
+        end
+        local lastCamT = osclock()
+        local camSwayPhase = math.random() * 6.28
+        local function smoothCam()
+            local nowT = osclock()
+            local dt = nowT - lastCamT
+            lastCamT = nowT
+            if dt <= 0 then dt = 0.016 elseif dt > 0.12 then dt = 0.12 end
+            local diff = tgtAngle - curAngle
+            while diff > 180  do diff = diff - 360 end
+            while diff < -180 do diff = diff + 360 end
+            local maxRate = tonumber(cfg.adv.turn_rate) or 140.0
+            local k = 1.0 - math.exp(-dt / 0.22)
+            local step = diff * k
+            local maxStep = maxRate * dt
+            if step > maxStep then step = maxStep elseif step < -maxStep then step = -maxStep end
+            if abs(diff) > 2.5 then
+                step = step + math.sin(nowT * 2.1 + camSwayPhase) * 2.5 * dt
+            end
+            curAngle = curAngle + step
+            while curAngle > 360 do curAngle = curAngle - 360 end
+            while curAngle < 0   do curAngle = curAngle + 360 end
+            pcall(setCameraPositionUnfixed, 0, math.rad(curAngle - 90))
+            camActive = true
+        end
+        local function syncCamAngle()
+            pcall(function()
+                local cx, cy, cz = getActiveCameraCoordinates()
+                local tx, ty, tz = getActiveCameraPointAt()
+                local dx, dy = tx - cx, ty - cy
+                if abs(dx) + abs(dy) > 0.01 then
+                    curAngle = (getHeadingFromVector2d(dx, dy) + 90) % 360
+                end
+            end)
+        end
+        local function stopMoving()
+            setGameKeyState(1, 0); setGameKeyState(16, 0); setGameKeyState(2, 0)
+        end
+        local function releaseCam()
+            if not camActive then return end
+            stopMoving(); pcall(restoreCamera); camActive = false
+        end
+        -- ---- "eyes": ray ahead at chest height for walls / rock objects ----
+        local function rayClearAhead(px, py, pz, vx, vy, dist, withObjects)
+            local ok, hit = pcall(function()
+                return (processLineOfSight(px, py, pz + 0.8,
+                    px + vx * dist, py + vy * dist, pz + 0.8,
+                    true, true, false, withObjects == true, false, false, false, false))
+            end)
+            if not ok then return true end
+            return not hit
+        end
+        -- Обход препятствий: если впереди стена/объект/машина — ищем свободный угол
+        -- (с «памятью» стороны объезда, чтобы не дёргаться влево-вправо).
+        local avoidSign, avoidUntil = 1, 0
+        local function chooseHeading(cx, cy, cz, dx, dy, withObjects)
+            if rayClearAhead(cx, cy, cz, dx, dy, PROBE, withObjects) then return dx, dy end
+            local nowT = osclock()
+            if nowT > avoidUntil then avoidSign = (math.random() < 0.5) and 1 or -1 end
+            local angles = { 24, 48, 72, 96, 120, 145 }
+            for _, mag in ipairs(angles) do
+                local r  = math.rad(mag * avoidSign)
+                local rx = dx * math.cos(r) - dy * math.sin(r)
+                local ry = dx * math.sin(r) + dy * math.cos(r)
+                if rayClearAhead(cx, cy, cz, rx, ry, PROBE, withObjects) then
+                    avoidSign = (avoidSign >= 0) and 1 or -1
+                    avoidUntil = nowT + 0.9
+                    return rx, ry
+                end
+            end
+            for _, mag in ipairs(angles) do
+                local r  = math.rad(-mag * avoidSign)
+                local rx = dx * math.cos(r) - dy * math.sin(r)
+                local ry = dx * math.sin(r) + dy * math.cos(r)
+                if rayClearAhead(cx, cy, cz, rx, ry, PROBE, withObjects) then
+                    avoidSign = -avoidSign
+                    avoidUntil = nowT + 0.9
+                    return rx, ry
+                end
+            end
+            return dx, dy
+        end
+        local function nearbyReadyOreKey(px, py, pz)
+            local clk = osclock()
+            local best, bestD = nil, 1e9
+            local charsList = nil
+            for k, d in pairs(oreDB) do
+                if d.active == true then
+                    local ban = routeBanned[k]
+                    if (not ban or clk >= ban) then
+                        local dist = getDist(px, py, pz, d.x, d.y, d.z)
+                        if dist < DETOUR_RADIUS and dist < bestD then
+                            if not charsList then charsList = getAllChars() end
+                            if not isOreOccupied(d.x, d.y, d.z, charsList) then
+                                bestD = dist; best = k
+                            end
+                        end
+                    end
+                end
+            end
+            return best
+        end
+        local function nearestRouteIdx(px, py, pz)
+            local best, bi = 1e9, 1
+            for i = 1, #MINE_ROUTE do
+                local w = MINE_ROUTE[i]
+                local dd = getDist(px, py, pz, w.x, w.y, w.z)
+                if dd < best then best = dd; bi = i end
+            end
+            return bi
+        end
+        -- Run to a coordinate (camera-steer + eyes). watchOre=true -> returns 'ore'
+        -- (detourKey set) when a ready ore appears nearby. Returns a status string.
+        local function runToCoord(tx, ty, tz, arriveDist, watchOre, checkOccupied, targetKey)
+            local lastDist, lastCheck, startT, oreT, bounces = 1e9, osclock(), osclock(), 0, 0
+            local lpx, lpy = nil, nil
+            while ui.autoroute.v and not ui.bot_paused do
+                if isCharDead(PLAYER_PED) or isCharInAnyCar(PLAYER_PED)
+
+                   or sampIsChatInputActive() or sampIsDialogActive() or isPauseMenuActive() then
+                    stopMoving(); return 'abort'
+                end
+                local cx, cy, cz = getCharCoordinates(PLAYER_PED)
+                local dd = getDist(cx, cy, cz, tx, ty, tz)
+                if dd <= arriveDist then stopMoving(); return 'arrived' end
+                if checkOccupied and (osclock() - oreT) > 0.5 then
+                    oreT = osclock()
+                    if isOreOccupied(tx, ty, tz) then stopMoving(); return 'abort' end
+                    if targetKey and oreDB[targetKey] and oreDB[targetKey].active ~= true then
+                        stopMoving(); return 'abort'
+                    end
+                end
+                if watchOre and (osclock() - oreT) > 0.3 then
+                    oreT = osclock()
+                    local k = nearbyReadyOreKey(cx, cy, cz)
+                    if k then detourKey = k; stopMoving(); return 'ore' end
+                end
+                local dx, dy = tx - cx, ty - cy
+                local dl = sqrt(dx * dx + dy * dy)
+                if dl > 0 then dx, dy = dx / dl, dy / dl end
+                local vx, vy = chooseHeading(cx, cy, cz, dx, dy, dd > 6.0)
+                setTargetAngle(getHeadingFromVector2d(vx, vy))
+                smoothCam()
+                local adiff = abs(((tgtAngle - curAngle + 180) % 360) - 180)
+                if adiff > 105.0 then
+                    setGameKeyState(1, 0); setGameKeyState(16, 0)       -- почти разворот: доворачиваем на месте
+                elseif dd > 6.0 and adiff < 35.0 then
+                    setGameKeyState(1, -255); setGameKeyState(16, 1)    -- спринт на прямых
+                else
+                    setGameKeyState(1, -255); setGameKeyState(16, 0)    -- на поворотах и у цели без спринта
+                end
+                if (osclock() - lastCheck) >= STUCK_CHECK then
+                    local moved = (lpx ~= nil) and getDist(cx, cy, 0, lpx, lpy, 0) or 999.0
+                    if moved < STUCK_MIN_MOVE then
+                        bounces = bounces + 1
+                        if bounces >= MAX_BOUNCE then stopMoving(); return 'stuck' end
+                        stopMoving()
+                        setVirtualKeyDown(0x20, true); wait(60); setVirtualKeyDown(0x20, false)  -- hop
+                        setGameKeyState(2, (bounces % 2 == 0) and -128 or 128)
+                        wait(300); setGameKeyState(2, 0)
+                        avoidSign = -avoidSign
+                    else
+                        bounces = 0
+                    end
+                    lpx, lpy = cx, cy
+                    lastDist = dd; lastCheck = osclock()
+                end
+                if (osclock() - startT) > 14.0 then stopMoving(); return 'timeout' end  -- anti-freeze
+                wait(0)
+            end
+            stopMoving(); return 'abort'
+        end
+        local function walkToOre(tgtKey)
+            local d = oreDB[tgtKey]
+            if not d then return false end
+            if d.active ~= true then return false end
+            if isOreOccupied(d.x, d.y, d.z) then routeBanned[tgtKey] = osclock() + 6.0; return false end
+            local st = runToCoord(d.x, d.y, d.z, 1.5, false, true, tgtKey)
+            if st == 'stuck' then routeBanned[tgtKey] = osclock() + BAN_TIME end
+            return st == 'arrived'
+        end
+        local function waitAndMine(tgtKey)
+            local t = osclock()
+            local altT = 0
+            local td = oreDB[tgtKey]
+            if td then oreLib.log(sfmt('[MINE] start (%.1f,%.1f,%.1f)', td.x, td.y, td.z)) end
+            while ui.autoroute.v and not ui.bot_paused and oreDB[tgtKey] do
+                if isCharDead(PLAYER_PED) or isCharInAnyCar(PLAYER_PED) then return end
+                if oreDB[tgtKey].active ~= true then
+                    oreLib.log(sfmt('[MINE] done in %.1fs', osclock() - t))
+                    return
+                end
+                lastMineKey = tgtKey; lastMineT = osclock()
+                stopMoving()
+                if (osclock() - altT) > (0.6 + math.random() * 0.25) then
+                    setGameKeyState(21, 255)
+                    setVirtualKeyDown(18, true)
+                    wait(90 + math.random(0, 40))
+                    setVirtualKeyDown(18, false)
+                    setGameKeyState(21, 0)
+                    altT = osclock()
+                end
+                wait(80)
+                if (osclock() - t) > 35.0 then
+                    oreLib.log(sfmt('[MINE] timeout in %.1fs', osclock() - t))
+                    routeBanned[tgtKey] = osclock() + 20.0
+                    return
+                end
+            end
+        end
+        -- ---- smooth route follower (look-ahead, never stops between dense points) ----
+        local LOOKAHEAD = 7.0
+        local routeIdx  = 1
+        local function followRoute()
+            local lastCheck = osclock()
+            local lpx, lpy  = getCharCoordinates(PLAYER_PED)
+            local oreT, bounces = 0, 0
+            local idxTimer, prevIdx = osclock(), routeIdx
+            while ui.autoroute.v and not ui.bot_paused do
+                if isCharDead(PLAYER_PED) or isCharInAnyCar(PLAYER_PED)
+
+                   or sampIsChatInputActive() or sampIsDialogActive() or isPauseMenuActive() then
+                    stopMoving(); return 'abort'
+                end
+                if #MINE_ROUTE == 0 then stopMoving(); return 'abort' end
+                if routeIdx > #MINE_ROUTE then routeIdx = 1 end
+                local cx, cy, cz = getCharCoordinates(PLAYER_PED)
+                -- detour to a ready ore nearby?
+                if (osclock() - oreT) > 0.3 then
+                    oreT = osclock()
+                    local k = nearbyReadyOreKey(cx, cy, cz)
+                    if k then detourKey = k; return 'ore' end
+                end
+                -- advance past waypoints already reached
+                local g1 = 0
+                while g1 < #MINE_ROUTE
+                      and getDist(cx, cy, cz, MINE_ROUTE[routeIdx].x, MINE_ROUTE[routeIdx].y, MINE_ROUTE[routeIdx].z) < ROUTE_ARRIVE do
+                    routeIdx = routeIdx + 1; if routeIdx > #MINE_ROUTE then routeIdx = 1 end
+                    g1 = g1 + 1
+                end
+                -- anti-circling: if the current waypoint can't be reached within a few
+                -- seconds (unreachable/elevated point), skip it instead of orbiting forever
+                if routeIdx ~= prevIdx then
+                    prevIdx = routeIdx; idxTimer = osclock()
+                elseif (osclock() - idxTimer) > 4.0 then
+                    routeIdx = routeIdx + 1; if routeIdx > #MINE_ROUTE then routeIdx = 1 end
+                    prevIdx = routeIdx; idxTimer = osclock()
+                end
+                -- aim at a point a few metres further along -> continuous running
+                local ti, tw = routeIdx, MINE_ROUTE[routeIdx]
+                local acc = getDist(cx, cy, cz, tw.x, tw.y, tw.z)
+                local g2 = 0
+                while acc < LOOKAHEAD and g2 < 8 do
+                    local ni = ti + 1; if ni > #MINE_ROUTE then ni = 1 end
+                    local nw = MINE_ROUTE[ni]
+                    acc = acc + getDist(tw.x, tw.y, tw.z, nw.x, nw.y, nw.z)
+                    ti, tw = ni, nw; g2 = g2 + 1
+                end
+                -- eyes: clear direction toward the look-ahead point
+                local dx, dy = tw.x - cx, tw.y - cy
+                local dl = sqrt(dx * dx + dy * dy)
+                if dl > 0 then dx, dy = dx / dl, dy / dl end
+                local vx, vy = chooseHeading(cx, cy, cz, dx, dy, true)
+                setTargetAngle(getHeadingFromVector2d(vx, vy))
+                smoothCam()
+                local adiff = abs(((tgtAngle - curAngle + 180) % 360) - 180)
+                if adiff > 105.0 then
+                    setGameKeyState(1, 0); setGameKeyState(16, 0)       -- почти разворот: доворачиваем на месте
+                elseif adiff < 40.0 then
+                    setGameKeyState(1, -255); setGameKeyState(16, 1)    -- спринт на прямых
+                else
+                    setGameKeyState(1, -255); setGameKeyState(16, 0)    -- на поворотах без спринта
+                end
+                -- stuck detection by actual player movement
+                if (osclock() - lastCheck) >= STUCK_CHECK then
+                    if getDist(cx, cy, 0, lpx, lpy, 0) < STUCK_MIN_MOVE then
+                        bounces = bounces + 1
+                        stopMoving()
+                        setVirtualKeyDown(0x20, true); wait(60); setVirtualKeyDown(0x20, false)   -- hop
+                        setGameKeyState(2, (bounces % 2 == 0) and -128 or 128); wait(250); setGameKeyState(2, 0)
+                        if bounces >= MAX_BOUNCE then
+                            routeIdx = routeIdx + 3; if routeIdx > #MINE_ROUTE then routeIdx = routeIdx - #MINE_ROUTE end
+                            bounces = 0
+                        end
+                    else
+                        bounces = 0
+                    end
+                    lpx, lpy = cx, cy
+                    lastCheck = osclock()
+                end
+                wait(0)
+            end
+            stopMoving(); return 'abort'
+        end
+        -- ---- hybrid main loop ----
+        local resync, wasActive = true, false
+        while true do
+            if ui.autoroute.v and not ui.bot_paused
+               and not isCharDead(PLAYER_PED)
+               and not isCharInAnyCar(PLAYER_PED)
+               and not sampIsChatInputActive()
+               and not sampIsDialogActive()
+               and not isPauseMenuActive() then
+                local px, py, pz = getCharCoordinates(PLAYER_PED)
+                if not wasActive then resync = true; wasActive = true; syncCamAngle() end
+                local oreKey = nearbyReadyOreKey(px, py, pz)
+                if oreKey then
+                    routeTarget = oreKey
+                    if walkToOre(oreKey) then waitAndMine(oreKey) end
+                    resync = true                       -- recompute nearest waypoint after detour
+                elseif #MINE_ROUTE > 0 then
+                    if resync then routeIdx = nearestRouteIdx(px, py, pz); resync = false end
+                    routeTarget = nil
+                    local st = followRoute()
+                    if st == 'ore' and detourKey then
+                        local k = detourKey; detourKey = nil
+                        routeTarget = k
+                        if walkToOre(k) then waitAndMine(k) end
+                        resync = true
+                    end
+                else
+                    wait(500)
+                end
+            else
+                releaseCam()
+                wasActive = false
+                wait(300)
+            end
+            wait(0)
+        end
+    end)
+    -- Route recorder: samples the path while recording is on
+    lua_thread.create(function()
+        while true do
+            wait(300)
+            if recording and not isCharDead(PLAYER_PED) then
+                local x, y, z = getCharCoordinates(PLAYER_PED)
+                local n = #recRoute
+                if n == 0 or getDist(x, y, z, recRoute[n].x, recRoute[n].y, recRoute[n].z) >= 2.0 then
+                    recRoute[n + 1] = { x = x, y = y, z = z }
+                end
+            end
+        end
+    end)
+    -- AI control API: файловый канал управления (moonloader/config/ai_cmd.txt -> ai_status.txt)
+    lua_thread.create(function()
+        local cfgDir = getWorkingDirectory() .. '\\config\\'
+        local cmdFile = cfgDir .. 'ai_cmd.txt'
+        local statusFile = cfgDir .. 'ai_status.txt'
+        local setMap = {
+            ['adv.autoroute']    = function(v) ui.autoroute.v = (v ~= 0); cfg.adv.autoroute = (v ~= 0) end,
+            ['adv.esp_smart']    = function(v) ui.esp_smart.v = (v ~= 0); cfg.adv.esp_smart = (v ~= 0) end,
+            ['adv.turn_rate']    = function(v) cfg.adv.turn_rate = v end,
+            ['main.automine']    = function(v) ui.automine.v = (v ~= 0); cfg.main.automine = (v ~= 0) end,
+            ['main.esp_basic']   = function(v) ui.esp_basic.v = (v ~= 0); cfg.main.esp_basic = (v ~= 0) end,
+            ['main.render_lines']= function(v) ui.render_lines.v = (v ~= 0); cfg.main.render_lines = (v ~= 0) end,
+            ['main.stats']       = function(v) ui.stats.v = (v ~= 0); cfg.main.stats = (v ~= 0) end,
+            ['main.spawn_time']  = function(v) cfg.main.spawn_time = v; ui.spawn_time.v = v end,
+            ['main.walkspeed']   = function(v) ui.walkspeed.v = v; cfg.main.walkspeed = v end,
+            ['main.fastwalk']    = function(v) ui.fastwalk.v = (v ~= 0); cfg.main.fastwalk = (v ~= 0) end,
+            ['main.cjrun']       = function(v) ui.cjrun.v = (v ~= 0); cfg.main.cjrun = (v ~= 0) end,
+            ['main.infrun']      = function(v) ui.infrun.v = (v ~= 0); cfg.main.infrun = (v ~= 0) end,
+            ['main.antifail']    = function(v) ui.antifail.v = (v ~= 0); cfg.main.antifail = (v ~= 0) end,
+            ['main.hospital']    = function(v) cfg.main.hospital = (v ~= 0) end,
+            ['main.hospital_radius'] = function(v) cfg.main.hospital_radius = v end,
+        }
+        local function processLine(line)
+            line = line:gsub('\r', ''):gsub('^%s+', ''):gsub('%s+$', '')
+            if line == '' or line:sub(1, 1) == '#' then return end
+            local cmd, rest = line:match('^(%S+)%s*(.*)$')
+            cmd = (cmd or ''):lower()
+            if cmd == 'set' then
+                local key, val = rest:match('^(%S+)%s*=%s*(%S+)$')
+                if key and setMap[key] and tonumber(val) then
+                    setMap[key](tonumber(val)); saveCfg()
+                end
+            elseif cmd == 'oreadd' then
+                local m = tonumber(rest:match('%d+') or '')
+                if m then oreLib.add(m) end
+            elseif cmd == 'pause' then ui.bot_paused = true
+            elseif cmd == 'resume' then ui.bot_paused = false
+            elseif cmd == 'mine_on' then
+                ui.autoroute.v = true; ui.automine.v = true
+                cfg.adv.autoroute = true; cfg.main.automine = true; ui.bot_paused = false; saveCfg()
+            elseif cmd == 'mine_off' then
+                ui.autoroute.v = false; ui.automine.v = false
+                cfg.adv.autoroute = false; cfg.main.automine = false; saveCfg()
+            elseif cmd == 'hospadd' then
+                local hx, hy, hz = getCharCoordinates(PLAYER_PED)
+                oreLib.hosp.add(hx, hy, hz)
+            elseif cmd == 'save' then saveCfg()
+            end
+        end
+        while true do
+            wait(700)
+            local _ok, _err = pcall(function()
+            local f = io.open(cmdFile, 'r')
+            if f then
+                local data = f:read('*a'); f:close()
+                if data and data ~= '' then
+                    for line in data:gmatch('[^\n]+') do processLine(line) end
+                    local w = io.open(cmdFile, 'w'); if w then w:write(''); w:close() end
+                end
+            end
+            pcall(function()
+                local px, py, pz = getCharCoordinates(PLAYER_PED)
+                local ready, soon, total = 0, 0, 0
+                local nowS = ostime()
+                local spawnT = tonumber(cfg.main.spawn_time) or 380
+                for k, d in pairs(oreDB) do
+                    total = total + 1
+                    if d.active == true then ready = ready + 1
+                    elseif d.timer == true and d.ct and d.ct > 0 then
+                        local eta = (d.ct + spawnT) - nowS
+                        if eta > -5 and eta <= 60 then soon = soon + 1 end
+                    end
+                end
+                local out = {}
+                local function kv(k, v) out[#out + 1] = k .. '=' .. tostring(v) end
+                kv('alive', 1)
+                kv('paused', ui.bot_paused and 1 or 0)
+                kv('autoroute', ui.autoroute.v and 1 or 0)
+                kv('automine', ui.automine.v and 1 or 0)
+                kv('esp_smart', ui.esp_smart.v and 1 or 0)
+                kv('esp_basic', ui.esp_basic.v and 1 or 0)
+                kv('stats', ui.stats.v and 1 or 0)
+                kv('spawn_time', tonumber(cfg.main.spawn_time) or 380)
+                kv('turn_rate', tonumber(cfg.adv.turn_rate) or 140)
+                kv('walkspeed', ui.walkspeed.v)
+                kv('ore_models', oreLib.str())
+                kv('ores_total', total)
+                kv('ores_ready', ready)
+                kv('ores_soon', soon)
+                do
+                    local mt = 0
+                    for i = 0, 5 do mt = mt + (_G.minedStats and _G.minedStats[i] or 0) end
+                    kv('mined_total', mt)
+                    kv('spawn_samples', spawnSamples.count)
+                end
+                kv('player_x', string.format('%.2f', px))
+                kv('player_y', string.format('%.2f', py))
+                kv('player_z', string.format('%.2f', pz))
+                kv('route', cfg.routes.active or '')
+                kv('hospital_guard', tobool(cfg.main.hospital) and 1 or 0)
+                kv('hospital_points', #oreLib.hosp.points)
+                kv('in_hospital', oreLib.hosp.isPos(px, py, pz) and 1 or 0)
+                local w = io.open(statusFile, 'w'); if w then w:write(table.concat(out, '\n') .. '\n'); w:close() end
+            end)
+            end)
+            if not _ok then oreLib.log('[API-ERR] ' .. tostring(_err)) end
+        end
+    end)
+    -- Hospital guard: при смерти/больнице выключаем бота и запоминаем точку больницы
+    lua_thread.create(function()
+        local wasDead = false
+        local deadAt = nil
+        local deadX, deadY, deadZ = 0, 0, 0
+        while true do
+            wait(250)
+            if tobool(cfg.main.hospital) then
+                local px, py, pz = getCharCoordinates(PLAYER_PED)
+                local dead = isCharDead(PLAYER_PED)
+                if dead then
+                    if not wasDead then
+                        wasDead = true
+                        deadAt = osclock()
+                        deadX, deadY, deadZ = px, py, pz
+                        if ui.autoroute.v or ui.automine.v then
+                            oreLib.hosp.disable('Вы погибли — бот выключен (больница)')
+                        end
+                    end
+                elseif wasDead then
+                    wasDead = false
+                    -- если после смерти персонажа перенесло в другое место — это и есть больница, запоминаем
+                    if deadAt and (osclock() - deadAt) < 180 and getDist(px, py, pz, deadX, deadY, deadZ) > 30.0 then
+                        oreLib.hosp.add(px, py, pz)
+                    end
+                    if ui.autoroute.v or ui.automine.v then
+                        oreLib.hosp.disable('Вы в больнице — бот выключен')
+                    else
+                        sampAddChatMessage(u8:decode(u8'{FFAA00}[Miner] Вы в больнице — бот выключен. /mine - включить снова.'), -1)
+                    end
+                elseif oreLib.hosp.isPos(px, py, pz) then
+                    if ui.autoroute.v or ui.automine.v then
+                        oreLib.hosp.disable('Вы в больнице — бот выключен')
+                    end
+                end
+            end
+        end
+    end)
+    -- Main Render Loop
+    local R_CELLS    = ceil(150 / GRID_CELL)  -- grid radius covering the 150m draw range
+    local statsTxt   = ''
+    local statsLines = 8
+    local statsT     = 0
+    while true do
+        wait(0)
+        imgui.Process = ui.window.v
+        local px, py, pz = getCharCoordinates(PLAYER_PED)
+        if ui.antifail.v and (isCharPlayingAnim(PLAYER_PED, 'FALL_collapse') or isCharPlayingAnim(PLAYER_PED, 'BOMBER_plant')) then
+            clearCharTasksImmediately(PLAYER_PED)
+        end
+        if ui.fastwalk.v and ui.walkspeed.v > 1.0 and not isCharDead(PLAYER_PED) and not isCharInAnyCar(PLAYER_PED) then
+            for i = 1, #WALK_ANIMS do
+                local name = WALK_ANIMS[i][2]
+                if isCharPlayingAnim(PLAYER_PED, name) then
+                    setCharAnimSpeed(PLAYER_PED, name, ui.walkspeed.v)
+                end
+            end
+        end
+        if ui.stats.v then
+            local rx, ry = getScreenResolution()
+            local sx     = rx - 250
+            local sy     = ry / 2 - 100
+            -- Stats change slowly; rebuild the (whole-DB) summary at most twice per second.
+            if (osclock() - statsT) > 0.5 then
+                local c, active, waitingCount = 0, 0, 0
+                local now_s     = ostime()
+                local spawnT    = cfg.main.spawn_time or 380
+                for k, d in pairs(oreDB) do
+                    c = c + 1
+                    if d.ct == 0 then
+                        active = active + 1
+                    else
+                        local remain = spawnT - (now_s - d.ct)
+                        if remain > -60 and remain <= 180 then waitingCount = waitingCount + 1 end
+                    end
+                end
+                local totalMined = 0
+                for i = 0, 5 do totalMined = totalMined + _G.minedStats[i] end
+                local sessionHours = mmax(0.0167, (osclock() - sessionStart) / 3600.0)
+                local orePerHour   = totalMined / sessionHours
+                local avgSpawn     = (spawnSamples.count > 0) and (spawnSamples.sum / spawnSamples.count) or 0
+                local priceArr = { cfg.price.stone, cfg.price.bronze, cfg.price.silver, cfg.price.gold, cfg.price.metal }
+                local income = 0
+                for i = 1, 5 do income = income + (_G.minedStats[i] or 0) * (priceArr[i] or 0) end
+                local txt = u8'СТАТИСТИКА РУД\n'
+                txt = txt .. sfmt(u8'Добыто за сессию: %d (%.1f/ч)\n', totalMined, orePerHour)
+                if income > 0 then
+                    txt = txt .. sfmt(u8'Доход: %d (%.0f/ч)\n', income, income / sessionHours)
+                end
+                if totalMined > 0 then
+                    for i = 1, 5 do
+                        if _G.minedStats[i] > 0 then
+                            txt = txt .. sfmt(' - %s: %d\n', oreTypeTag[i] or '?', _G.minedStats[i])
+                        end
+                    end
+                    if _G.minedStats[0] > 0 then
+                        txt = txt .. sfmt(u8' - Неизвестно: %d\n', _G.minedStats[0])
+                    end
+                end
+                txt = txt .. '\n'
+                if avgSpawn > 0 then
+                    txt = txt .. sfmt(u8'Сред. время респа: %dс (%d замеров)\n', floor(avgSpawn), spawnSamples.count)
+                end
+                txt = txt .. sfmt(u8'Руды в очереди на спавн: %d\n', waitingCount)
+                txt = txt .. sfmt(u8'Всего точек в базе: %d\n', c)
+                txt = txt .. sfmt(u8'Активно (сейчас): %d\n', active)
+                if ui.autoroute.v then
+                    txt = txt .. sfmt(u8'Авто-маршрут: цель %s\n', routeTarget and 'есть' or 'нет')
+                end
+                local lines = 8
+                if income > 0 then lines = lines + 1 end
+                if totalMined > 0 then
+                    for i = 1, 5 do if _G.minedStats[i] > 0 then lines = lines + 1 end end
+                    if _G.minedStats[0] > 0 then lines = lines + 1 end
+                end
+                if avgSpawn > 0 then lines = lines + 1 end
+                if ui.autoroute.v then lines = lines + 1 end
+                statsTxt   = txt
+                statsLines = lines
+                statsT     = osclock()
+            end
+            renderDrawBox(sx - 10, sy - 10, 250, statsLines * 15 + 10, 0xAA000000)
+            renderFontDrawText(font, u8:decode(statsTxt), sx, sy, 0xFFFFFFFF)   -- CP1251 for render font
+        end
+        -- ESP: only walk the grid cells within the 150m draw range around the player,
+        -- instead of iterating the entire database every frame.
+        if ui.esp_basic.v or ui.esp_smart.v then
+            local now = ostime()
+            local pcx, pcy = gridCell(px), gridCell(py)
+            for dx = -R_CELLS, R_CELLS do
+                local col = oreGrid[pcx + dx]
+                if col then
+                    for dy = -R_CELLS, R_CELLS do
+                        local cell = col[pcy + dy]
+                        if cell then
+                            for k in pairs(cell) do
+                                local d = oreDB[k]
+                                if d then drawOreEsp(k, d, px, py, pz, now) end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+end
+function hook.onSetObjectMaterial(objectId, data)
+    if data and data.textureName then
+        local tName = data.textureName
+        if minetex then
+            local _o = sampGetObjectHandleBySampId(objectId)
+            if _o and doesObjectExist(_o) and oreLib.isOre(getObjectModel(_o)) then
+                sampAddChatMessage('{AAAAAA}[tex] ' .. tostring(tName) .. ' => ' .. tostring(oreTextures[tName] or 0), -1)
+            end
+        end
+        local oType = oreTextures[tName]
+        if oType then
+            local obj = sampGetObjectHandleBySampId(objectId)
+            if obj and doesObjectExist(obj) and oreLib.isOre(getObjectModel(obj)) then
+                local _, x, y, z = getObjectCoordinates(obj)
+                local k = oreKey(x, y, z)
+                if not oreInsert(k, { x=x, y=y, z=z, ls=ostime(), ct=0, type=oType }) then
+                    -- ore objects carry several textures (base rock + the type one);
+                    -- a specific type (2..5) always wins, never downgrade back to stone(1)
+                    local d = oreDB[k]
+                    if not d.locked then            -- game-text-confirmed type is authoritative
+                        local cur = d.type or 0
+                        if oType > 1 or cur == 0 then d.type = oType end
+                    end
+                end
+                dbSaveDebounced()
+            end
+        end
+    end
+end
+-- Reliable ore type from the mining game-text ("metal + 1", "bronze + 2", ...).
+-- The mined spot is tagged + locked so the ambiguous texture detection can't change it,
+-- and mined amounts are counted here (accurate per type).
+function hook.onDisplayGameText(style, time, text)
+    if type(text) == 'string' then oreLib.log('[GT] ' .. text) end
+    if type(text) ~= 'string' then return end
+    local t = text:lower()
+    local typ
+    if     t:find('stone')  then typ = 1
+    elseif t:find('bronze') then typ = 2
+    elseif t:find('silver') then typ = 3
+    elseif t:find('gold')   then typ = 4
+    elseif t:find('metal')  then typ = 5 end
+    if not typ then return end
+    local amt = tonumber(t:match('(%d+)')) or 1
+    _G.minedStats[typ] = (_G.minedStats[typ] or 0) + amt
+    -- tag the ore we just mined (nearest spot)
+    -- which ore did we just mine? prefer the bot's active mining target,
+    -- else the ore we are standing right on (tight radius) -- avoids tagging the next ore
+    local key
+    if lastMineKey and oreDB[lastMineKey] and (osclock() - lastMineT) < 6.0 then
+        key = lastMineKey
+    else
+        local px, py, pz = getCharCoordinates(PLAYER_PED)
+        local best, bd = nil, 1e9
+        for k, d in pairs(oreDB) do
+            local dist = getDist(px, py, pz, d.x, d.y, d.z)
+            if dist < bd then bd = dist; best = k end
+        end
+        if best and bd < 3.5 then key = best end
+    end
+    if key and oreDB[key] then
+        oreDB[key].type   = typ
+        oreDB[key].locked = true
+        dbSaveDebounced()
+    end
+end
+-- ============================================================
+-- Hook: auto-respond to incoming /b chat messages
+-- ============================================================
+function hook.onServerMessage(color, text)
+    if type(text) == 'string' then oreLib.log('[CHAT] ' .. text) end
+    if type(text) == 'string' and tobool(cfg.main.hospital) then
+        local lt = text:lower()
+        if (lt:find('больниц') or lt:find('госпитал')) and (ui.autoroute.v or ui.automine.v) then
+            local hx, hy, hz = getCharCoordinates(PLAYER_PED)
+            if not oreLib.inMine(hx, hy, hz) then oreLib.hosp.add(hx, hy, hz) end
+            oreLib.hosp.disable('Вы попали в больницу — бот выключен')
+        end
+    end
+    if type(text) == 'string' and (ui.autoroute.v or ui.automine.v) then
+        local lt2 = text:lower()
+        if lt2:find('инструмент') and (lt2:find('лари') or lt2:find('купить')) then
+            oreLib.log('[NOTOOL] ' .. text)
+            oreLib.hosp.disable('Нет кирки для добычи (купите у Лари) — бот выключен')
+            return
+        end
+    end
+    if not ui.auto_respond.v then return end
+    if type(text) ~= 'string' then return end
+    -- Detect /b (OOC) messages by format: (( ... ))
+    local isOOC = false
+    if text:find('^%(%( ') or text:find('^%(%(') then
+        isOOC = true
+    end
+    if not isOOC then return end
+    -- Skip own messages
+    local ok, myId = pcall(function() return select(2, sampGetPlayerIdByCharHandle(PLAYER_PED)) end)
+    if ok and myId then
+        local myNick = sampGetPlayerNickname(myId)
+        if myNick then
+            local sender = text:match('^%(%(? ?([%w_]+)')
+            if sender and sender == myNick then return end
+        end
+    end
+    -- Cooldown check
+    if (osclock() - lastAutoRespondTime) < autoRespondCooldown then return end
+    -- Send with natural delay
+    lua_thread.create(function()
+        wait(math.random(800, 2500))
+        sendRandomResponse()
+    end)
+end
