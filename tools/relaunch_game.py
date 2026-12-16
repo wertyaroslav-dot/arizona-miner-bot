@@ -143,6 +143,11 @@ def main() -> None:
         gw = find_window("Arizona RP")
         if gw:
             break
+        # в текущей установке окно игры называется «Arizona» (класс Grand theft auto San Andreas)
+        cand = find_any(class_name="Grand theft auto San Andreas")
+        if cand:
+            gw = cand
+            break
         time.sleep(0.5)
     print("game window:", gw)
     if gw:

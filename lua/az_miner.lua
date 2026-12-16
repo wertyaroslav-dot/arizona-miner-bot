@@ -155,10 +155,22 @@ local oreLib = {
     end,
     scan = { ok = true, error = nil, lastOkAt = 0 },
     stop = { reason = nil, at = 0, detail = nil },
+    logBuf = {},
+    -- Ѕатчевый лог: строки коп€тс€ в пам€ти и пишутс€ одним разом (раньше был open/append/close
+    -- на каждое сообщение чата Ч при спаме Arizona это давало микро-фризы в главном потоке игры).
     log = function(msg)
+        local buf = oreLib.logBuf
+        buf[#buf + 1] = os.date('%H:%M:%S ') .. tostring(msg)
+        if #buf >= 40 then oreLib.flushLog() end
+    end,
+    flushLog = function()
+        local buf = oreLib.logBuf
+        if #buf == 0 then return end
+        local data = table.concat(buf, '\n') .. '\n'
+        oreLib.logBuf = {}
         pcall(function()
             local f = io.open(getWorkingDirectory() .. '\\config\\ai_log.txt', 'a')
-            if f then f:write(os.date('%H:%M:%S ') .. tostring(msg) .. '\n'); f:close() end
+            if f then f:write(data); f:close() end
         end)
     end,
 }
@@ -1582,8 +1594,13 @@ function main()
     if ui.cjrun.v  then setAnimGroupForChar(PLAYER_PED, 'PLAYER') end
     if ui.infrun.v then memory.setint8(0xB7CEE4, 1) end
     do
-        local lf = io.open(getWorkingDirectory() .. '\\config\\ai_log.txt', 'w')
-        if lf then lf:write(''); lf:close() end
+        local logPath = getWorkingDirectory() .. '\\config\\ai_log.txt'
+        local lf = io.open(logPath, 'r')
+        if lf then
+            local sz = lf:seek('end') or 0
+            lf:close()
+            if sz > 3 * 1024 * 1024 then os.remove(logPath) end
+        end
     end
     -- Background DB thread
     lua_thread.create(function()
@@ -2364,6 +2381,7 @@ function main()
             wait(300)
             beat = beat + 1
             local okLoop, errLoop = pcall(function()
+                pcall(oreLib.flushLog)
                 local _ok, _err = pcall(processQueue)
                 if not _ok then oreLib.log('[API-ERR] queue: ' .. tostring(_err)) end
                 local _ok2, _err2 = pcall(processLegacy)
@@ -2426,7 +2444,7 @@ function main()
         wait(0)
         imgui.Process = ui.window.v
         local px, py, pz = getCharCoordinates(PLAYER_PED)
-        if ui.antifail.v and (isCharPlayingAnim(PLAYER_PED, 'FALL_collapse') or isCharPlayingAnim(PLAYER_PED, 'BOMBER_plant')) then
+        if ui.antifail.v and isCharPlayingAnim(PLAYER_PED, 'FALL_collapse') then
             clearCharTasksImmediately(PLAYER_PED)
         end
         if ui.fastwalk.v and ui.walkspeed.v > 1.0 and not isCharDead(PLAYER_PED) and not isCharInAnyCar(PLAYER_PED) then
