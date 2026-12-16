@@ -147,6 +147,7 @@ class BotEngine:
         self._stop_reason: str = ""
         self._stop_detail: str = ""
         self._suspended: str | None = None
+        self._screen_blocked: str | None = None  # 'focus'|'minimized' — пауза только экранных задач
         self.last_report: dict | None = None
         self.last_report_paths: tuple | None = None
         self._prev = {"toggle": False, "stop": False}
@@ -388,6 +389,46 @@ class BotEngine:
         self.journal.event("resume", f"возобновление после: {labels.get(reason, reason)}")
         self._notify()
 
+    def _memory_tasks_enabled(self) -> bool:
+        """Есть ли включённые задачи, читающие память игры (работают без экрана и фокуса)."""
+        return any(
+            slot.enabled and slot.task is not None and getattr(slot.task, "memory_only", False)
+            for slot in self.slots
+        )
+
+    def _set_screen_block(self, reason: str | None) -> None:
+        """Потеря фокуса/сворачивание окна: на паузу ставятся только экранные задачи.
+
+        Задачи, читающие память игры (miner), продолжают работать — им кадр и фокус не нужны.
+        """
+        if reason == self._screen_blocked:
+            return
+        prev, self._screen_blocked = self._screen_blocked, reason
+        now = time.monotonic()
+        self._ctx.now = now
+        for slot in self.slots:
+            task = slot.task
+            if task is None or getattr(task, "memory_only", False) or not slot.enabled:
+                continue
+            try:
+                if reason is not None:
+                    task.on_pause(now, reason)
+                else:
+                    task.on_resume(now, prev or "focus")
+            except Exception:
+                self.log.exception("ошибка %s в задаче %s", "on_pause" if reason else "on_resume", slot.name)
+        if reason is not None and prev is None:
+            txt = (
+                "потерян фокус окна игры — экранные задачи приостановлены (задачи по памяти работают)"
+                if reason == "focus" else
+                "окно игры не найдено или свёрнуто — экранные задачи приостановлены (задачи по памяти работают)"
+            )
+            self.journal.event("focus", txt)
+            self._notify()
+        elif reason is None and prev is not None:
+            self.journal.event("resume", "фокус/окно игры восстановлены — экранные задачи продолжены")
+            self._notify()
+
     def _stop_and_report(self) -> None:
         now = time.monotonic()
         self._ctx.now = now
@@ -401,6 +442,7 @@ class BotEngine:
                 pass
         self.input.release_all()
         self._suspended = None
+        self._screen_blocked = None
         if self.session.started_wall is None or self.last_report is not None:
             return  # отчёт уже сформирован — повторно не пишем (одна сессия = один отчёт)
         reason = self._stop_reason or STOP_MANUAL
@@ -546,6 +588,7 @@ class BotEngine:
         self._stop_reason = ""
         self._stop_detail = ""
         self._suspended = None
+        self._screen_blocked = None
         self.last_report = None
         self.last_report_paths = None
         self.manual_paused = False
@@ -622,25 +665,38 @@ class BotEngine:
                     continue
 
                 got = self.capture.grab()
-                if got is None:
-                    self._warn_throttled("window", "окно игры не найдено или свёрнуто — жду")
-                    self._suspend("minimized")
-                    time.sleep(0.3)
-                    continue
-                frame, (left, top, width, height) = got
-                foreground = self.capture.is_foreground()
-                if self.only_foreground and not foreground:
-                    self._warn_throttled("focus", "окно игры не в фокусе — задачи не выполняются")
-                    self._suspend("focus")
-                    continue
+                frame = None
+                origin = (0, 0)
+                width = height = 0
+                if got is not None:
+                    frame, (left, top, width, height) = got
+                    origin = (left, top)
+                foreground = bool(frame is not None and self.capture.is_foreground())
+                screen_ok = frame is not None and (foreground or not self.only_foreground)
+
                 if self.chat_input_active:
                     self._suspend("chat_input")
+                    continue
+
+                # Потеря фокуса/сворачивание: экранные задачи на паузе, задачи по памяти игры (miner) работают.
+                screen_reason = None
+                if not screen_ok:
+                    screen_reason = "minimized" if frame is None else "focus"
+                    self._warn_throttled(
+                        "minimized" if frame is None else "focus",
+                        "окно игры не найдено или свёрнуто — экранные задачи ждут (задачи по памяти работают)"
+                        if frame is None else
+                        "окно игры не в фокусе — экранные задачи ждут (задачи по памяти работают)",
+                    )
+                self._set_screen_block(screen_reason)
+                if frame is None and not self._memory_tasks_enabled():
+                    time.sleep(0.3)
                     continue
 
                 next_frame = ctx.now + period
                 self._resume()
                 ctx.now = time.monotonic()
-                ctx.origin = (left, top)
+                ctx.origin = origin
                 ctx.size = (width, height)
                 ctx.is_foreground = foreground
                 ctx.chat_input_active = self.chat_input_active
@@ -650,6 +706,8 @@ class BotEngine:
                 for slot in list(self.slots):
                     if not slot.enabled or slot.task is None:
                         continue
+                    if self._screen_blocked and not getattr(slot.task, "memory_only", False):
+                        continue  # экранная задача на паузе: нет фокуса/кадра
                     try:
                         slot.task.update(ctx, frame)
                     except Exception as exc:

@@ -128,6 +128,7 @@ class _OreTarget:
 @register("miner")
 class MinerTask(Task):
     name = "miner"
+    memory_only = True  # читает память GTA (игрок, камера, пул объектов, педы) — экран/фокус не нужны
 
     def __init__(self, cfg, app_cfg, input_ctl, logger) -> None:
         super().__init__(cfg, app_cfg, input_ctl, logger)

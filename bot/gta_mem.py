@@ -136,31 +136,53 @@ class ProcessMemory:
             pass
 
 
+_BROWSER_CLASS_PARTS = (
+    "chrome_widgetwin", "mozillawindowclass", "applicationframewindow", "ieframe", "operawindowclass",
+)
+_GTA_CLASS_PARTS = ("grand theft auto", "gta", "samp")
+
+
 def find_game_pid(title_regex: str) -> int | None:
-    """PID процесса видимого не свёрнутого окна, заголовок которого подходит под регулярку."""
+    """PID процесса GTA, подходящего под регулярку.
+
+    Учитываются окна игры (класс Grand theft auto San Andreas и т.п.) и отсекаются браузерные/Electron
+    окна (например, окно лаунчера с тем же заголовком «Arizona»). Свёрнутое окно тоже подходит:
+    чтение памяти процесса работает независимо от видимости и фокуса окна.
+    """
     try:
         regex = re.compile(title_regex, re.IGNORECASE)
     except re.error:
         return None
-    found: list[tuple[bool, int]] = []
+    found: list[tuple[int, int, int]] = []  # (приоритет: 0 — класс GTA, 1 — прочее; свёрнуто; pid)
 
     def callback(hwnd: int, _param: object) -> bool:
-        if win32gui.IsWindowVisible(hwnd):
-            title = win32gui.GetWindowText(hwnd)
-            if title and regex.search(title):
-                try:
-                    pid = int(win32process.GetWindowThreadProcessId(hwnd)[1])
-                    found.append((bool(win32gui.IsIconic(hwnd)), pid))
-                except Exception:
-                    pass
+        if not win32gui.IsWindowVisible(hwnd):
+            return True
+        try:
+            cls = win32gui.GetClassName(hwnd).lower()
+        except Exception:
+            return True
+        if any(part in cls for part in _BROWSER_CLASS_PARTS):
+            return True
+        title = win32gui.GetWindowText(hwnd)
+        if not title:
+            return True
+        if not (regex.search(title) or regex.search(cls)):
+            return True
+        try:
+            pid = int(win32process.GetWindowThreadProcessId(hwnd)[1])
+            iconic = 1 if win32gui.IsIconic(hwnd) else 0
+        except Exception:
+            return True
+        is_gta = any(part in cls for part in _GTA_CLASS_PARTS)
+        found.append((0 if is_gta else 1, iconic, pid))
         return True
 
     win32gui.EnumWindows(callback, None)
     if not found:
         return None
-    # сначала не свёрнутые окна, но свёрнутое окно тоже подходит: память процесса доступна
-    found.sort(key=lambda item: item[0])
-    return found[0][1]
+    found.sort()
+    return found[0][2]
 
 
 class GtaMemory:

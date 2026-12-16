@@ -88,6 +88,8 @@ class Context:
 
 class Task:
     name = "task"
+    # True — задача читает память игры и работает без захвата экрана/фокуса окна (например, miner)
+    memory_only: bool = False
 
     def __init__(
         self,
