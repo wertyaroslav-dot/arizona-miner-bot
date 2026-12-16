@@ -87,6 +87,9 @@ local cfgDefault = {
         esp_smart = false,
         autoroute = false,
         turn_rate = 140,
+        autohop = false,
+        noafk = false,
+        alt_gap = 0.6,
         hud_x = 100,
         hud_y = 650
     },
@@ -155,25 +158,26 @@ local oreLib = {
     end,
     scan = { ok = true, error = nil, lastOkAt = 0 },
     stop = { reason = nil, at = 0, detail = nil },
-    logBuf = {},
-    -- Батчевый лог: строки копятся в памяти и пишутся одним разом (раньше был open/append/close
-    -- на каждое сообщение чата — при спаме Arizona это давало микро-фризы в главном потоке игры).
-    log = function(msg)
-        local buf = oreLib.logBuf
-        buf[#buf + 1] = os.date('%H:%M:%S ') .. tostring(msg)
-        if #buf >= 40 then oreLib.flushLog() end
-    end,
-    flushLog = function()
-        local buf = oreLib.logBuf
-        if #buf == 0 then return end
-        local data = table.concat(buf, '\n') .. '\n'
-        oreLib.logBuf = {}
-        pcall(function()
-            local f = io.open(getWorkingDirectory() .. '\\config\\ai_log.txt', 'a')
-            if f then f:write(data); f:close() end
-        end)
-    end,
 }
+-- Батчевый лог: строки копятся в памяти и пишутся одним разом (раньше был open/append/close
+-- на каждое сообщение чата — при спаме Arizona это давало микро-фризы в главном потоке игры).
+-- Объявляем после таблицы: внутри литерала local oreLib ещё не виден функциям.
+oreLib.logBuf = {}
+oreLib.log = function(msg)
+    local buf = oreLib.logBuf
+    buf[#buf + 1] = os.date('%H:%M:%S ') .. tostring(msg)
+    if #buf >= 40 then oreLib.flushLog() end
+end
+oreLib.flushLog = function()
+    local buf = oreLib.logBuf
+    if #buf == 0 then return end
+    local data = table.concat(buf, '\n') .. '\n'
+    oreLib.logBuf = {}
+    pcall(function()
+        local f = io.open(getWorkingDirectory() .. '\\config\\ai_log.txt', 'a')
+        if f then f:write(data); f:close() end
+    end)
+end
 -- Ensure auto section exists
 if type(cfg.auto) ~= 'table' then cfg.auto = { auto_respond = false, auto_respond_text = '', auto_respond_delay = 3 } end
 -- Ensure ores section exists
@@ -181,6 +185,9 @@ if type(cfg.ores) ~= 'table' then cfg.ores = {} end
 cfg.ores.models = (cfg.ores.models ~= nil) and tostring(cfg.ores.models) or '3930'
 if cfg.ores.autolearn == nil then cfg.ores.autolearn = true end
 if tonumber(cfg.adv.turn_rate) == nil then cfg.adv.turn_rate = 140 end
+if cfg.adv.autohop == nil then cfg.adv.autohop = false end
+if cfg.adv.noafk == nil then cfg.adv.noafk = false end
+if tonumber(cfg.adv.alt_gap) == nil then cfg.adv.alt_gap = 0.6 end
 if cfg.main.hospital == nil then cfg.main.hospital = true end
 if tonumber(cfg.main.hospital_radius) == nil then cfg.main.hospital_radius = 12 end
 -- ImGui vars
@@ -194,6 +201,9 @@ local ui = {
     automine    = imBool(tobool(cfg.main.automine)),
     fastwalk    = imBool(tobool(cfg.main.fastwalk)),
     walkspeed   = imgui.ImFloat(cfg.main.walkspeed),
+    autohop     = imBool(tobool(cfg.adv.autohop)),
+    noafk       = imBool(tobool(cfg.adv.noafk)),
+    alt_gap     = imgui.ImFloat(tonumber(cfg.adv.alt_gap) or 0.6),
     spawn_time  = imInt(cfg.main.spawn_time),
     esp_basic   = imBool(tobool(cfg.main.esp_basic)),
     render_lines= imBool(tobool(cfg.main.render_lines)),
@@ -1176,6 +1186,16 @@ function imgui.OnDrawFrame()
             end
             imgui.PopItemWidth()
         end
+        if uiToggle(u8'Авто-прыжок при беге (Bhop)', ui.autohop) then cfg.adv.autohop = ui.autohop.v; saveCfg() end
+        if uiToggle(u8'Анти-AFK (микро-шаг при простое)', ui.noafk) then cfg.adv.noafk = ui.noafk.v; saveCfg() end
+        if ui.automine.v then
+            imgui.Spacing()
+            imgui.PushItemWidth(200)
+            if imgui.SliderFloat(u8'Интервал ALT, с', ui.alt_gap, 0.25, 1.5, '%.2f с') then
+                cfg.adv.alt_gap = ui.alt_gap.v; saveCfg()
+            end
+            imgui.PopItemWidth()
+        end
     elseif activeTab == 2 then
         -- ===== ESP =====
         if uiToggle(u8'Обычный РВХ (150м)', ui.esp_basic) then cfg.main.esp_basic = ui.esp_basic.v; saveCfg() end
@@ -1987,6 +2007,8 @@ function main()
         local function waitAndMine(tgtKey)
             local t = osclock()
             local altT = 0
+            local altGap = tonumber(cfg.adv.alt_gap) or 0.6
+            if altGap < 0.25 then altGap = 0.25 end
             local td = oreDB[tgtKey]
             if td then oreLib.log(sfmt('[MINE] start (%.1f,%.1f,%.1f)', td.x, td.y, td.z)) end
             while ui.autoroute.v and not ui.bot_paused and oreDB[tgtKey] do
@@ -1997,7 +2019,7 @@ function main()
                 end
                 lastMineKey = tgtKey; lastMineT = osclock()
                 stopMoving()
-                if (osclock() - altT) > (0.6 + math.random() * 0.25) then
+                if (osclock() - altT) > (altGap + math.random() * 0.25) then
                     setGameKeyState(21, 255)
                     setVirtualKeyDown(18, true)
                     wait(90 + math.random(0, 40))
@@ -2134,6 +2156,49 @@ function main()
             wait(0)
         end
     end)
+    -- Доп. функции: авто-прыжок при беге (bhop) и анти-AFK (микро-шаг при простое)
+    lua_thread.create(function()
+        local lastJump = 0
+        local anchorX, anchorY, anchorZ, idleSince = nil, nil, nil, nil
+        while true do
+            wait(120)
+            local ok, err = pcall(function()
+                if isCharDead(PLAYER_PED) or isCharInAnyCar(PLAYER_PED) then
+                    anchorX, anchorY, anchorZ, idleSince = nil, nil, nil, nil
+                    return
+                end
+                if sampIsChatInputActive() or sampIsDialogActive() or isPauseMenuActive() then return end
+                local px, py, pz = getCharCoordinates(PLAYER_PED)
+                local vx, vy, vz = getCharVelocity(PLAYER_PED)
+                local spd = sqrt(vx * vx + vy * vy)
+                if ui.autohop.v and spd > 2.0 and (osclock() - lastJump) > (0.22 + math.random() * 0.16)
+                   and not isCharPlayingAnim(PLAYER_PED, 'BOMBER_plant') then
+                    setVirtualKeyDown(0x20, true)
+                    wait(45)
+                    setVirtualKeyDown(0x20, false)
+                    lastJump = osclock()
+                end
+                if ui.noafk.v then
+                    if anchorX == nil then
+                        anchorX, anchorY, anchorZ, idleSince = px, py, pz, osclock()
+                    elseif getDist(px, py, pz, anchorX, anchorY, anchorZ) > 1.2 then
+                        anchorX, anchorY, anchorZ, idleSince = px, py, pz, osclock()
+                    elseif (osclock() - idleSince) > 25.0 and not isCharPlayingAnim(PLAYER_PED, 'BOMBER_plant') then
+                        -- микро-шаг вбок и обратно: персонаж остаётся на месте, активность для анти-AFK идёт
+                        setGameKeyState(2, 96)
+                        wait(110)
+                        setGameKeyState(2, -96)
+                        wait(110)
+                        setGameKeyState(2, 0)
+                        anchorX, anchorY, anchorZ, idleSince = nil, nil, nil, nil
+                    end
+                else
+                    anchorX, anchorY, anchorZ, idleSince = nil, nil, nil, nil
+                end
+            end)
+            if not ok then oreLib.log('[EXTRA-ERR] ' .. tostring(err)) end
+        end
+    end)
     -- Route recorder: samples the path while recording is on
     lua_thread.create(function()
         while true do
@@ -2181,6 +2246,9 @@ function main()
             ['adv.autoroute']    = function(v) ui.autoroute.v = (v ~= 0); cfg.adv.autoroute = (v ~= 0) end,
             ['adv.esp_smart']    = function(v) ui.esp_smart.v = (v ~= 0); cfg.adv.esp_smart = (v ~= 0) end,
             ['adv.turn_rate']    = function(v) cfg.adv.turn_rate = v end,
+            ['adv.autohop']      = function(v) ui.autohop.v = (v ~= 0); cfg.adv.autohop = (v ~= 0) end,
+            ['adv.noafk']        = function(v) ui.noafk.v = (v ~= 0); cfg.adv.noafk = (v ~= 0) end,
+            ['adv.alt_gap']      = function(v) ui.alt_gap.v = v; cfg.adv.alt_gap = v end,
             ['main.automine']    = function(v) ui.automine.v = (v ~= 0); cfg.main.automine = (v ~= 0) end,
             ['main.esp_basic']   = function(v) ui.esp_basic.v = (v ~= 0); cfg.main.esp_basic = (v ~= 0) end,
             ['main.render_lines']= function(v) ui.render_lines.v = (v ~= 0); cfg.main.render_lines = (v ~= 0) end,
@@ -2349,6 +2417,9 @@ function main()
             kv('spawn_time', tonumber(cfg.main.spawn_time) or 380)
             kv('turn_rate', tonumber(cfg.adv.turn_rate) or 140)
             kv('walkspeed', ui.walkspeed.v)
+            kv('autohop', ui.autohop.v and 1 or 0)
+            kv('noafk', ui.noafk.v and 1 or 0)
+            kv('alt_gap', tonumber(cfg.adv.alt_gap) or 0.6)
             kv('ore_models', oreLib.str())
             kv('ores_total', total)
             kv('ores_ready', ready)

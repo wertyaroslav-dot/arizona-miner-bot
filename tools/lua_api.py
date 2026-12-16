@@ -37,7 +37,7 @@ from pathlib import Path
 DEFAULT_CFG_DIR = Path(r"D:\SteamLibrary\Arizona Games Launcher\bin\arizona\moonloader\config")
 
 SET_KEYS = (
-    "adv.autoroute", "adv.esp_smart", "adv.turn_rate",
+    "adv.autoroute", "adv.esp_smart", "adv.turn_rate", "adv.autohop", "adv.noafk", "adv.alt_gap",
     "main.automine", "main.esp_basic", "main.render_lines", "main.stats",
     "main.spawn_time", "main.walkspeed", "main.fastwalk", "main.cjrun",
     "main.infrun", "main.antifail", "main.hospital", "main.hospital_radius",
@@ -57,6 +57,7 @@ EXIT_NO_ACK = 5
 # Ключи, которые печатает `status` (в этом порядке; отсутствующие пропускаются).
 STATUS_KEYS = (
     "alive", "updated_at", "paused", "autoroute", "automine", "spawn_time", "turn_rate",
+    "autohop", "noafk", "alt_gap",
     "esp_smart", "esp_basic", "stats", "ore_models", "ores_total", "ores_ready", "ores_soon",
     "ores_soon_window", "ores_mined", "mined_total", "spawn_samples",
     "scan", "scan_ok_at", "scan_error",
