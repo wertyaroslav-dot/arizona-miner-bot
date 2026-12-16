@@ -1,4 +1,13 @@
-"""Главный цикл бота: захват кадра, горячие клавиши, команды из чата, управление задачами на лету."""
+"""Главный цикл бота: захват кадра, горячие клавиши, команды из чата, управление задачами на лету.
+
+Общий механизм сессии:
+- пауза/потеря фокуса/сворачивание/ввод в чате -> приостановка задач: задачи отпускают
+  зажатые клавиши (on_pause), движок дополнительно сбрасывает все удержания input.release_all();
+  после возврата задачи заново определяют нужное движение (on_resume);
+- остановка (ручная, горячая клавиша, команда, фриз/спек администратора, лимиты) ->
+  request_stop(reason) -> выход из цикла -> задачи деактивируются, клавиши отпускаются,
+  формируется один отчёт сессии (JSON + CSV) с причиной остановки.
+"""
 from __future__ import annotations
 
 import ctypes
@@ -8,10 +17,27 @@ import time
 from typing import Callable
 
 from .capture import WindowCapture
-from .config import bool_value
-from .errors import ConfigError
+from .config import ConfigError, bool_value, resolve_path
 from .ingame import IngameCommandListener, normalize_command
 from .input_ctl import InputController
+from .journal import DecisionJournal
+from .profiles import DEFAULT_PROFILE_NAME, list_profiles, load_named_profile, profiles_dir
+from .session import (
+    STOP_ADMIN_FREEZE,
+    STOP_ADMIN_SPEC,
+    STOP_COMMAND,
+    STOP_CTRL_C,
+    STOP_HOTKEY,
+    STOP_LIMIT_FAILURES,
+    STOP_LIMIT_MINED,
+    STOP_LIMIT_TIME,
+    STOP_MANUAL,
+    SessionLimits,
+    SessionTracker,
+    reason_label,
+    report_paths,
+)
+from .signals import admin_signals_from_cfg
 from .tasks.base import Context, Task, TaskSlot, build_slots
 
 _VK: dict[str, int] = {f"f{i}": 0x6F + i for i in range(1, 13)}
@@ -74,7 +100,43 @@ class BotEngine:
         self.vk_toggle = parse_hotkey(hot.get("toggle_pause", "F9"), "hotkeys.toggle_pause")
         self.vk_stop = parse_hotkey(hot.get("stop", "F10"), "hotkeys.stop")
 
+        # ---- сессия, журнал, лимиты, сигналы администратора, отчёт ----
+        self.session = SessionTracker(limits=SessionLimits.from_cfg(cfg.get("session_limits")))
+        self.journal = DecisionJournal()
+        report_cfg = cfg.get("session_report") if isinstance(cfg.get("session_report"), dict) else {}
+        self.report_enabled = bool_value(report_cfg.get("enabled", True), "session_report.enabled")
+        report_dir = report_cfg.get("dir", "logs")
+        if not isinstance(report_dir, str) or not report_dir.strip():
+            raise ConfigError("session_report.dir: ожидается путь строкой")
+        self.report_dir = resolve_path(cfg, report_dir)
+        self.admin_monitor = admin_signals_from_cfg(cfg, resolve_path)
+
         self.slots: list[TaskSlot] = build_slots(cfg, self.input, self.log.getChild("tasks"), lenient=lenient)
+        for slot in self.slots:
+            task = slot.task
+            if task is None:
+                continue
+            if hasattr(task, "set_session"):
+                try:
+                    task.set_session(self.session)
+                except Exception:
+                    self.log.exception("не удалось привязать сессию к задаче %s", slot.name)
+            if hasattr(task, "set_journal"):
+                try:
+                    task.set_journal(self.journal)
+                except Exception:
+                    self.log.exception("не удалось привязать журнал к задаче %s", slot.name)
+
+        # ---- профили шахты ----
+        self.profiles_dir = profiles_dir(cfg)
+        self.active_profile_name: str = DEFAULT_PROFILE_NAME
+        self.profile_display: str = "Текущий конфиг (по умолчанию)"
+        prof_name = cfg.get("profile") or ""
+        if isinstance(prof_name, str) and prof_name.strip():
+            ok, _msg = self.apply_mine_profile(prof_name.strip())
+            if not ok:
+                self.log.warning("профиль шахты %r не применён: %s", prof_name, _msg)
+
         self.command_bindings = self._parse_command_bindings(cfg)
         self._cmd_listener: IngameCommandListener | None = None
 
@@ -82,6 +144,11 @@ class BotEngine:
         self.manual_paused = False
         self._running = False
         self._stop_event = threading.Event()
+        self._stop_reason: str = ""
+        self._stop_detail: str = ""
+        self._suspended: str | None = None
+        self.last_report: dict | None = None
+        self.last_report_paths: tuple | None = None
         self._prev = {"toggle": False, "stop": False}
         self._warn_times: dict[str, float] = {}
         self._error_times: dict[str, float] = {}
@@ -127,6 +194,24 @@ class BotEngine:
     @property
     def paused(self) -> bool:
         return bool(self.manual_paused or time.monotonic() < self._ctx.resume_at)
+
+    @property
+    def stop_reason(self) -> str:
+        return self._stop_reason
+
+    @property
+    def stop_detail(self) -> str:
+        return self._stop_detail
+
+    @property
+    def suspended_reason(self) -> str | None:
+        return self._suspended
+
+    @property
+    def last_stop_text(self) -> str:
+        if not self._stop_reason:
+            return ""
+        return reason_label(self._stop_reason, self._stop_detail)
 
     @property
     def chat_input_active(self) -> bool:
@@ -176,7 +261,12 @@ class BotEngine:
             slot.enabled = True
         else:
             slot.enabled = False
+            try:
+                slot.task.on_pause(now, "disabled")
+            except Exception:
+                pass
             slot.task.deactivate(now)
+            self.input.release_all()
         message = f"задача {slot.name}: {'включена' if enabled else 'выключена'}"
         self.log.info("%s", message)
         self._notify()
@@ -201,9 +291,193 @@ class BotEngine:
         self.set_paused(not self.paused)
         return self.paused
 
+    # ---------- общий механизм остановки сессии ----------
+    def request_stop(self, reason: str = STOP_MANUAL, detail: str = "") -> None:
+        """Единая точка остановки: ручная, F10, команда, фриз/спек, лимиты."""
+        if not self._stop_reason:
+            self._stop_reason = reason
+            self._stop_detail = detail
+            label = reason_label(reason, detail)
+            self.log.info("остановка сессии: %s", label)
+            self.journal.event("stop", f"остановка: {label}", coords=self._task_coords(), detail=detail)
+            self._notify()
+        self._stop_event.set()
+
+    def _task_coords(self):
+        miner = self._miner_task()
+        if miner is not None and hasattr(miner, "target_pos"):
+            return None
+        return None
+
+    def notify_admin_signal(self, kind: str, text: str = "") -> None:
+        """Официальное уведомление: фриз администратором ('freeze') или наблюдение ('spec')."""
+        if kind in ("freeze", "admin_freeze"):
+            code = STOP_ADMIN_FREEZE
+        elif kind in ("spec", "admin_spec"):
+            code = STOP_ADMIN_SPEC
+        else:
+            return
+        if self._stop_reason == code:
+            return  # повторное уведомление не создаёт второй отчёт
+        self.journal.event(
+            "admin",
+            f"уведомление администратора: {reason_label(code)}",
+            coords=self._task_coords(),
+            detail=text.strip()[:300],
+        )
+        self.log.warning("получено уведомление администратора (%s): %s", kind, text.strip()[:200])
+        self.request_stop(code, detail=text.strip()[:200])
+
+    def _check_limits(self, now: float) -> None:
+        lim = self.session.limits
+        if not lim.enabled or self._stop_event.is_set():
+            return
+        if lim.max_duration_min > 0 and self.session.active and self.session.duration_s >= lim.max_duration_min * 60.0:
+            self.request_stop(STOP_LIMIT_TIME, f"{lim.max_duration_min:g} мин")
+        elif lim.max_confirmed > 0 and self.session.confirmed_mined >= lim.max_confirmed:
+            self.request_stop(STOP_LIMIT_MINED, f"{self.session.confirmed_mined} ≥ {lim.max_confirmed} ед.")
+        elif lim.max_consecutive_failures > 0 and self.session.consecutive_failures >= lim.max_consecutive_failures:
+            self.request_stop(STOP_LIMIT_FAILURES, f"{self.session.consecutive_failures} подряд ≥ {lim.max_consecutive_failures}")
+
+    def _suspend(self, reason: str) -> None:
+        """Приостановка выполнения: задачи отпускают клавиши, движок сбрасывает все удержания."""
+        if self._suspended is not None:
+            return
+        self._suspended = reason
+        now = time.monotonic()
+        self._ctx.now = now
+        for slot in self.slots:
+            if not slot.enabled or slot.task is None:
+                continue
+            try:
+                slot.task.on_pause(now, reason)
+            except Exception:
+                self.log.exception("ошибка on_pause в задаче %s", slot.name)
+        released = self.input.release_all()
+        detail = f"отпущено клавиш: {', '.join(released)}" if released else ""
+        if reason in ("manual_pause", "auto_pause"):
+            self.journal.event("pause", "пауза: выполнение приостановлено, клавиши отпущены", detail=detail)
+        elif reason == "focus":
+            self.log.info("окно игры не в фокусе — выполнение приостановлено, клавиши отпущены")
+            self.journal.event("focus", "потерян фокус окна игры — выполнение приостановлено, клавиши отпущены", detail=detail)
+        elif reason == "minimized":
+            self.journal.event("focus", "окно игры не найдено или свёрнуто — выполнение приостановлено, клавиши отпущены", detail=detail)
+        elif reason == "chat_input":
+            self.journal.event("focus", "ввод в чате игры — движение приостановлено, клавиши отпущены", detail=detail)
+        self._notify()
+
+    def _resume(self) -> None:
+        reason = self._suspended
+        if reason is None:
+            return
+        self._suspended = None
+        now = time.monotonic()
+        self._ctx.now = now
+        for slot in self.slots:
+            if not slot.enabled or slot.task is None:
+                continue
+            try:
+                slot.task.on_resume(now, reason)
+            except Exception:
+                self.log.exception("ошибка on_resume в задаче %s", slot.name)
+        labels = {
+            "manual_pause": "пауза", "auto_pause": "автопауза", "focus": "возврат фокуса окна игры",
+            "minimized": "окно игры восстановлено", "chat_input": "ввод в чате завершён",
+        }
+        self.log.info("выполнение продолжено (после: %s)", labels.get(reason, reason))
+        self.journal.event("resume", f"возобновление после: {labels.get(reason, reason)}")
+        self._notify()
+
+    def _stop_and_report(self) -> None:
+        now = time.monotonic()
+        self._ctx.now = now
+        for slot in self.slots:
+            task = slot.task
+            if task is None:
+                continue
+            try:
+                task.deactivate(now)
+            except Exception:
+                pass
+        self.input.release_all()
+        self._suspended = None
+        if self.session.started_wall is None or self.last_report is not None:
+            return  # отчёт уже сформирован — повторно не пишем (одна сессия = один отчёт)
+        reason = self._stop_reason or STOP_MANUAL
+        detail = self._stop_detail
+        data = self.session.finish(reason, detail, now=now)
+        self.last_report = data
+        label = reason_label(reason, detail)
+        self.log.info(
+            "сессия завершена: причина — %s; длительность %.1f с, движение %.1f с, простой %.1f с, "
+            "подтверждённая добыча %d (%.1f/ч)",
+            label, data["duration_s"], data["moving_s"], data["idle_s"], data["confirmed_mined"], data["confirmed_per_hour"],
+        )
+        self.journal.set_state("сессия остановлена", reason=label)
+        self.journal.event("stop", f"сессия завершена: {label}", detail=f"добыча: {data['confirmed_mined']}")
+        if self.report_enabled:
+            try:
+                jp, cp = report_paths(self.report_dir, self.session.started_wall)
+                self.session.write_json(jp)
+                self.session.write_csv(cp)
+                self.last_report_paths = (jp, cp)
+                self.log.info("отчёт сессии сохранён: %s (CSV: %s)", jp, cp)
+            except Exception as exc:  # noqa: BLE001
+                self.log.warning("не удалось сохранить отчёт сессии: %s", exc)
+
+    # ---------- профили шахты ----------
+    def _miner_task(self) -> Task | None:
+        slot = self._find_slot("miner")
+        return slot.task if slot is not None and slot.task is not None else None
+
+    def profile_names(self) -> list[tuple[str, str]]:
+        out: list[tuple[str, str]] = [(DEFAULT_PROFILE_NAME, "Текущий конфиг (по умолчанию)")]
+        for prof in list_profiles(self.profiles_dir):
+            out.append((prof["name"], prof.get("description") or prof["name"]))
+        return out
+
+    def apply_mine_profile(self, name: str) -> tuple[bool, str]:
+        try:
+            prof = load_named_profile(self.cfg, name or DEFAULT_PROFILE_NAME)
+        except ConfigError as exc:
+            return False, str(exc)
+        if prof["name"] != DEFAULT_PROFILE_NAME:
+            task = self._miner_task()
+            if task is None or not hasattr(task, "apply_profile"):
+                return False, "задача miner недоступна — профиль не применён"
+            try:
+                task.apply_profile(prof)
+            except ConfigError as exc:
+                return False, str(exc)
+        else:
+            task = self._miner_task()
+            if task is not None and hasattr(task, "apply_profile"):
+                try:
+                    task.apply_profile(prof)
+                except ConfigError as exc:
+                    return False, str(exc)
+        self.active_profile_name = prof["name"]
+        self.profile_display = "Текущий конфиг (по умолчанию)" if prof["name"] == DEFAULT_PROFILE_NAME else prof["name"]
+        self.log.info("профиль шахты: %s", self.profile_display)
+        self.journal.event("profile", f"применён профиль шахты: {self.profile_display}")
+        self._notify()
+        return True, f"профиль шахты: {self.profile_display}"
+
     def status_lines(self) -> list[str]:
-        state = "пауза" if self.paused else ("работает" if self._running else "остановлен")
+        if self._running:
+            state = "пауза" if self.paused else "работает"
+        else:
+            state = "остановлен"
         lines = [f"бот: {state}"]
+        if not self._running and self._stop_reason:
+            lines.append(f"причина остановки: {self.last_stop_text}")
+        if self.session.started_wall is not None:
+            lines.append(
+                f"сессия: добыча {self.session.confirmed_mined}, движение {self.session.moving_s:.1f} с, простой {self.session.idle_s:.1f} с"
+            )
+        if self._suspended:
+            lines.append(f"приостановлено: {self._suspended}")
+        lines.append(f"профиль шахты: {self.profile_display}")
         for slot in self.slots:
             if slot.task is None:
                 lines.append(f"{slot.name}: недоступна ({slot.error})")
@@ -235,15 +509,12 @@ class BotEngine:
             self.set_paused(False)
         elif op == "stop":
             self.log.info("команда %s: остановка бота", command)
-            self.request_stop()
+            self.request_stop(STOP_COMMAND, f"команда {command}")
         elif op == "status":
             for line in self.status_lines():
                 self.log.info("%s", line)
         else:
             self.log.warning("команда %s: неизвестное действие %r", command, action)
-
-    def request_stop(self) -> None:
-        self._stop_event.set()
 
     # ---------- служебное ----------
     def _edge(self, name: str, vk: int) -> bool:
@@ -272,10 +543,17 @@ class BotEngine:
             return
         self._running = True
         self._stop_event.clear()
+        self._stop_reason = ""
+        self._stop_detail = ""
+        self._suspended = None
+        self.last_report = None
+        self.last_report_paths = None
         self.manual_paused = False
         ctx = self._ctx
         ctx.resume_at = 0.0
         ctx.now = time.monotonic()
+        self.session.start(ctx.now)
+        self.journal.set_state("работает", reason="сессия запущена")
 
         for slot in self.slots:
             if slot.enabled and slot.task is not None:
@@ -327,34 +605,48 @@ class BotEngine:
                     next_frame = 0.0
                 if self._edge("stop", self.vk_stop):
                     self.log.info("остановка по горячей клавише %s", _vk_name(self.vk_stop))
+                    self.request_stop(STOP_HOTKEY, f"клавиша {_vk_name(self.vk_stop)}")
                     break
-                if self.manual_paused:
-                    time.sleep(0.02)
-                    continue
-                if ctx.tasks_paused():
-                    time.sleep(0.05)
+                if self.admin_monitor is not None:
+                    signal = self.admin_monitor.poll()
+                    if signal is not None:
+                        self.notify_admin_signal(signal[0], signal[1])
+                        if self._stop_event.is_set():
+                            break
+                if self.manual_paused or ctx.tasks_paused():
+                    self._suspend("manual_pause" if self.manual_paused else "auto_pause")
+                    time.sleep(0.02 if self.manual_paused else 0.05)
                     continue
                 if ctx.now < next_frame:
                     time.sleep(min(0.01, next_frame - ctx.now))
                     continue
-                next_frame = ctx.now + period
 
                 got = self.capture.grab()
                 if got is None:
                     self._warn_throttled("window", "окно игры не найдено или свёрнуто — жду")
+                    self._suspend("minimized")
                     time.sleep(0.3)
                     continue
                 frame, (left, top, width, height) = got
                 foreground = self.capture.is_foreground()
                 if self.only_foreground and not foreground:
                     self._warn_throttled("focus", "окно игры не в фокусе — задачи не выполняются")
+                    self._suspend("focus")
+                    continue
+                if self.chat_input_active:
+                    self._suspend("chat_input")
                     continue
 
+                next_frame = ctx.now + period
+                self._resume()
                 ctx.now = time.monotonic()
                 ctx.origin = (left, top)
                 ctx.size = (width, height)
                 ctx.is_foreground = foreground
                 ctx.chat_input_active = self.chat_input_active
+                self._check_limits(ctx.now)
+                if self._stop_event.is_set():
+                    break
                 for slot in list(self.slots):
                     if not slot.enabled or slot.task is None:
                         continue
@@ -364,7 +656,9 @@ class BotEngine:
                         self._log_task_error(slot.name, exc)
         except KeyboardInterrupt:
             self.log.info("остановлено с клавиатуры (Ctrl+C)")
+            self.request_stop(STOP_CTRL_C, "Ctrl+C")
         finally:
+            self._stop_and_report()
             self.close()
             self._running = False
             self.log.info("бот остановлен")
@@ -387,4 +681,8 @@ class BotEngine:
                 task.close()
             except Exception:
                 pass
+        try:
+            self.input.release_all()
+        except Exception:
+            pass
         self.capture.close()

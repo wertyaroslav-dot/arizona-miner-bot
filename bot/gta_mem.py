@@ -38,6 +38,13 @@ PROCESS_VM_READ = 0x0010
 PROCESS_QUERY_INFORMATION = 0x0400
 
 
+class MemoryReadError(RuntimeError):
+    """Не удалось прочитать пул/структуру памяти игры.
+
+    Это ошибка чтения, а НЕ пустой результат: «объектов нет» бывает только при успешном скане.
+    """
+
+
 @dataclass(frozen=True)
 class Vec3:
     x: float
@@ -214,17 +221,21 @@ class GtaMemory:
     def _scan_pool(self, pool_addr: int, stride: int, model_filter: int | None) -> list[tuple[Vec3, int, int]]:
         pool_ptr = self.pm.u32(pool_addr)
         if not pool_ptr:
-            return []
+            raise MemoryReadError(f"пул 0x{pool_addr:X}: нулевой указатель (игра ещё не загружена?)")
         header = self.pm.read(pool_ptr, 0x14)
         if header is None:
-            return []
+            raise MemoryReadError(f"пул 0x{pool_addr:X}: не прочитан заголовок")
         p_objects, p_bytemap, n_size, _first_free = struct.unpack("<IIii", header[:16])
         if not p_objects or not p_bytemap or not (0 < n_size <= 12000):
-            return []
+            raise MemoryReadError(
+                f"пул 0x{pool_addr:X}: некорректный заголовок (objects=0x{p_objects:X}, bytemap=0x{p_bytemap:X}, n={n_size})"
+            )
         flags = self.pm.read(p_bytemap, n_size)
+        if flags is None:
+            raise MemoryReadError(f"пул 0x{pool_addr:X}: не прочитана карта занятости")
         block = self.pm.read(p_objects, n_size * stride)
-        if flags is None or block is None:
-            return []
+        if block is None:
+            raise MemoryReadError(f"пул 0x{pool_addr:X}: не прочитан блок объектов ({n_size}x{stride})")
         out: list[tuple[Vec3, int, int]] = []
         unpack_model = struct.Struct("<H").unpack_from
         unpack_ptr = struct.Struct("<I").unpack_from

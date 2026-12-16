@@ -140,6 +140,21 @@ local oreLib = {
     end,
     str = function() return table.concat(oreModelList, ',') end,
     learnEnabled = function() return tobool(cfg.ores.autolearn) end,
+    -- Общие правила состояния точки (HUD, ESP и API используют одну и ту же функцию).
+    -- 'active' — руда есть сейчас; 'mined' — добыта нами, таймер подтверждён (eta>0);
+    -- 'expired' — таймер истёк (пора проверять); 'empty' — пустая/неизвестная точка без подтверждённого таймера.
+    SOON_WINDOW = 180,
+    spotState = function(d, nowS, spawnT)
+        if d.active == true then return 'active', 0 end
+        if d.timer == true and d.ct and d.ct > 0 then
+            local eta = (d.ct + spawnT) - nowS
+            if eta > 0 then return 'mined', eta end
+            return 'expired', eta
+        end
+        return 'empty', 0
+    end,
+    scan = { ok = true, error = nil, lastOkAt = 0 },
+    stop = { reason = nil, at = 0, detail = nil },
     log = function(msg)
         pcall(function()
             local f = io.open(getWorkingDirectory() .. '\\config\\ai_log.txt', 'a')
@@ -1365,13 +1380,13 @@ local function drawOreEsp(k, d, px, py, pz, now)
     local dist = getDist(px, py, pz, d.x, d.y, d.z)
     if dist >= 150.0 then return end
     local dtype   = d.type or 0
-    local active  = (d.active == true)
+    local spawnT  = tonumber(cfg.main.spawn_time) or 380
+    local st, eta = oreLib.spotState(d, now, spawnT)
+    local active  = (st == 'active')
     local tag     = oreTypeTag[dtype] or u8'Руда'
     local baseCol = oreTypeColor[dtype] or 0xFFFFFFFF
-    local spawnT  = tonumber(cfg.main.spawn_time) or 380
-    local timeSince = (not active) and (d.ct and d.ct > 0) and (now - d.ct) or 0
-    local remain    = (not active) and (spawnT - timeSince) or 0
-    local timerKnown = (not active) and (d.timer == true) and d.ct and d.ct > 0
+    local remain    = (st == 'mined') and eta or 0
+    local timerKnown = (st == 'mined')
     local drawIt, txt, col, lineCol, drawLine, progress = false, '', 0xFFFFFFFF, 0xFFFFFFFF, false, nil
     if active then
         if ui.esp_basic.v or ui.esp_smart.v then
@@ -1455,6 +1470,34 @@ local function drawOreEsp(k, d, px, py, pz, now)
         end
         drawEspMarker(sx, sy, col, txt, lineCol, drawLine, bsx, bsy, flashT, progress)
     end
+end
+-- Остановка сессии по официальному уведомлению администратора (фриз/наблюдение).
+-- Повторное уведомление не создаёт второй отчёт; снятие фриза не возобновляет бота — только /mine вручную.
+oreLib.adminStop = function(code, text)
+    if oreLib.stop.reason then return end
+    oreLib.stop.reason = code
+    oreLib.stop.at = os.time()
+    oreLib.stop.detail = tostring(text or '')
+    pcall(function()
+        setGameKeyState(1, 0); setGameKeyState(16, 0); setGameKeyState(2, 0); setGameKeyState(21, 0)
+        setVirtualKeyDown(18, false)
+    end)
+    ui.autoroute.v = false; ui.automine.v = false
+    cfg.adv.autoroute = false; cfg.main.automine = false
+    ui.bot_paused = false
+    saveCfg()
+    local px, py, pz = 0, 0, 0
+    pcall(function() px, py, pz = getCharCoordinates(PLAYER_PED) end)
+    local detail = oreLib.stop.detail:gsub('[\r\n]+', ' ')
+    local rep_txt = 'reason=' .. code .. '\ntime=' .. tostring(oreLib.stop.at) .. '\ndetail=' .. detail
+        .. '\nplayer=' .. string.format('%.2f,%.2f,%.2f', px, py, pz) .. '\n'
+    pcall(function()
+        local f = io.open(getWorkingDirectory() .. '\\config\\ai_stop_report.txt', 'w')
+        if f then f:write(rep_txt); f:close() end
+    end)
+    oreLib.log('[STOP] ' .. code .. ': ' .. detail)
+    local label = (code == 'admin_freeze') and 'заморозка администратором' or 'наблюдение администратора (спек)'
+    sampAddChatMessage(u8:decode(u8'{FF4444}[Miner] Остановка: ') .. label .. u8:decode(u8'. Сессия завершена. /mine - запустить вручную.'), -1)
 end
 function main()
     while not isSampAvailable() do wait(0) end
@@ -1557,7 +1600,9 @@ function main()
             local still = prevPx ~= nil and (abs(ppx - prevPx) + abs(ppy - prevPy)) < 1.2
             local miningNow = isCharPlayingAnim(PLAYER_PED, 'BOMBER_plant')
             local activeNow = {}
-            if pool then
+            local scanOk = pool ~= nil and pool.nSize ~= nil and pool.nSize > 0 and pool.nSize <= 12000
+                and pool.pObjects ~= nil and pool.byteMap ~= nil
+            if scanOk then
                 for i = 0, pool.nSize - 1 do
                     if band(pool.byteMap[i].nValue, 0x80) == 0 then
                         local ptr = pool.pObjects + i * 0x19C
@@ -1592,74 +1637,94 @@ function main()
                     end
                 end
             end
-            -- Авто-определение модели руды: игрок стоял рядом, играла анимация добычи, объект исчез -> запоминаем модель
-            if still and playerAlive and (miningNow or prevMining) and oreLib.learnEnabled() and next(nearTrack) ~= nil then
-                for key, model in pairs(nearTrack) do
-                    if curNear[key] == nil and not oreLib.isOre(model) then
-                        local tx, ty, tz = key:match('([%d%.%-]+)|([%d%.%-]+)|([%d%.%-]+)')
-                        tx, ty, tz = tonumber(tx), tonumber(ty), tonumber(tz)
-                        if tx and ty and tz then
-                            local ddx, ddy = tx - ppx, ty - ppy
-                            if ddx*ddx + ddy*ddy < 16.0 and abs(tz - ppz) < 3.0 then
-                                if oreLib.add(model) then
-                                    sampAddChatMessage(u8:decode(u8'{00FF00}[Miner] Руда определена: модель ') .. tostring(model) .. u8:decode(u8' (ore_models: ') .. oreLib.str() .. ')', -1)
+            -- Состояние скана: успешный скан (даже пустой) отличается от ошибки чтения пула.
+            if oreLib.scan.ok ~= scanOk then
+                oreLib.scan.ok = scanOk
+                if scanOk then
+                    oreLib.scan.error = nil
+                    oreLib.log('[SCAN] пул объектов снова читается — состояние руды снова актуально')
+                else
+                    oreLib.scan.error = 'пул объектов недоступен (getObjectPool вернул nil или некорректный заголовок)'
+                    oreLib.log('[SCAN] ошибка чтения пула объектов — данные о руде устарели, решения приостановлены')
+                end
+            end
+            if scanOk then oreLib.scan.lastOkAt = osclock() end
+            if scanOk then
+                -- Авто-определение модели руды: игрок стоял рядом, играла анимация добычи, объект исчез -> запоминаем модель
+                if still and playerAlive and (miningNow or prevMining) and oreLib.learnEnabled() and next(nearTrack) ~= nil then
+                    for key, model in pairs(nearTrack) do
+                        if curNear[key] == nil and not oreLib.isOre(model) then
+                            local tx, ty, tz = key:match('([%d%.%-]+)|([%d%.%-]+)|([%d%.%-]+)')
+                            tx, ty, tz = tonumber(tx), tonumber(ty), tonumber(tz)
+                            if tx and ty and tz then
+                                local ddx, ddy = tx - ppx, ty - ppy
+                                if ddx*ddx + ddy*ddy < 16.0 and abs(tz - ppz) < 3.0 then
+                                    if oreLib.add(model) then
+                                        sampAddChatMessage(u8:decode(u8'{00FF00}[Miner] Руда определена: модель ') .. tostring(model) .. u8:decode(u8' (ore_models: ') .. oreLib.str() .. ')', -1)
+                                    end
                                 end
                             end
                         end
                     end
                 end
+                -- Активные руды — по фактическому наличию камней (3930) в пуле (activeNow).
+                -- d.active — есть ли руда сейчас; d.timer — таймер респавна ТОЛЬКО для подтверждённой добычи нами.
+                local px, py, pz = getCharCoordinates(PLAYER_PED)
+                local changed = false
+                local nowS = ostime()
+                local nowClk = osclock()
+                for k, d in pairs(oreDB) do
+                    local distToOre = getDist(px, py, pz, d.x, d.y, d.z)
+                    if distToOre < 230.0 then
+                        local isActive = activeNow[k] or false
+                        local wasActive = d.active
+                        d.active = isActive
+                        if isActive then
+                            d.ls = nowS
+                            if d.ct ~= 0 then
+                                local wasMined = (d.timer == true)
+                                local realInterval = nowS - d.ct
+                                if wasMined and realInterval > 30 and realInterval < 1200 then
+                                    spawnSamples.sum   = spawnSamples.sum + realInterval
+                                    spawnSamples.count = spawnSamples.count + 1
+                                    if spawnSamples.count >= 3 then
+                                        local avg = floor(spawnSamples.sum / spawnSamples.count)
+                                        if abs(avg - cfg.main.spawn_time) > 5 then
+                                            cfg.main.spawn_time  = avg
+                                            ui.spawn_time.v      = avg
+                                            saveCfg()
+                                        end
+                                    end
+                                end
+                                d.ct = 0
+                                oreSpawnFlash[k] = osclock()
+                                changed = true
+                            end
+                            if d.timer then d.timer = false; changed = true end
+                        else
+                            if wasActive == true then
+                                -- Руда была и исчезла (скан успешный). Различаем:
+                                -- подтверждённая добыча игроком (наша цель и недавно жали ALT) -> таймер респавна;
+                                -- просто исчезновение (другой игрок/десинк) -> пустая точка без прогноза.
+                                d.ct = nowS
+                                local confirmed = (lastMineKey == k) and ((nowClk - (lastMineT or -999)) < 8.0)
+                                d.timer = confirmed and true or false
+                                changed = true
+                            elseif d.ct == 0 then
+                                d.ct = nowS          -- впервые видим пустую точку: без таймера до первой добычи
+                                d.timer = false
+                                changed = true
+                            end
+                        end
+                    else
+                        d.active = false
+                    end
+                end
+                if changed then dbSaveDebounced() end
             end
             nearTrack = curNear
             prevPx, prevPy = ppx, ppy
             prevMining = miningNow
-            -- Активные руды — по фактическому наличию объекта в пуле (activeNow).
-            -- d.active — есть ли руда сейчас; d.timer — таймер спавна только для реально добытой руды.
-            local px, py, pz = getCharCoordinates(PLAYER_PED)
-            local changed = false
-            local nowS = ostime()
-            for k, d in pairs(oreDB) do
-                local distToOre = getDist(px, py, pz, d.x, d.y, d.z)
-                if distToOre < 230.0 then
-                    local isActive = activeNow[k] or false
-                    local wasActive = d.active
-                    d.active = isActive
-                    if isActive then
-                        d.ls = nowS
-                        if d.ct ~= 0 then
-                            local wasMined = (d.timer == true)
-                            local realInterval = nowS - d.ct
-                            if wasMined and realInterval > 30 and realInterval < 1200 then
-                                spawnSamples.sum   = spawnSamples.sum + realInterval
-                                spawnSamples.count = spawnSamples.count + 1
-                                if spawnSamples.count >= 3 then
-                                    local avg = floor(spawnSamples.sum / spawnSamples.count)
-                                    if abs(avg - cfg.main.spawn_time) > 5 then
-                                        cfg.main.spawn_time  = avg
-                                        ui.spawn_time.v      = avg
-                                        saveCfg()
-                                    end
-                                end
-                            end
-                            d.ct = 0
-                            oreSpawnFlash[k] = osclock()
-                            changed = true
-                        end
-                        if d.timer then d.timer = false; changed = true end
-                    else
-                        if wasActive == true then
-                            d.ct = nowS          -- только что добыли: запускаем таймер спавна
-                            d.timer = true
-                            changed = true
-                        elseif d.ct == 0 then
-                            d.ct = nowS          -- впервые видим пустую точку: без таймера до первой добычи
-                            d.timer = false
-                            changed = true
-                        end
-                    end
-                else
-                    d.active = false
-                end
-            end
             -- Debounced disk write: at most once every 5s instead of on every change.
             if changed then dbSaveDebounced() end
             if dbSavePending and (osclock() - lastDbSaveTime) > 5.0 then
@@ -2065,11 +2130,36 @@ function main()
             end
         end
     end)
-    -- AI control API: файловый канал управления (moonloader/config/ai_cmd.txt -> ai_status.txt)
+    -- AI control API (контракт 2):
+    --   ai_queue.log + ai_ack/<id>.txt — надёжная доставка команд (id, подтверждение, повтор не выполняет дважды);
+    --   ai_cmd.txt — старый канал (совместимость, без подтверждения);
+    --   ai_status.txt — снимок статуса с updated_at, публикуется атомарно (temp + MoveFileExA).
     lua_thread.create(function()
         local cfgDir = getWorkingDirectory() .. '\\config\\'
-        local cmdFile = cfgDir .. 'ai_cmd.txt'
-        local statusFile = cfgDir .. 'ai_status.txt'
+        local legacyCmdFile = cfgDir .. 'ai_cmd.txt'
+        local queueFile     = cfgDir .. 'ai_queue.log'
+        local stateFile     = cfgDir .. 'ai_queue.state'
+        local ackDir        = cfgDir .. 'ai_ack\\'
+        local statusFile    = cfgDir .. 'ai_status.txt'
+        local okffi = pcall(function()
+            ffi.cdef[[ int MoveFileExA(const char* lpExistingFileName, const char* lpNewFileName, unsigned long dwFlags); ]]
+        end)
+        local function atomicWrite(path, content)
+            local tmp = path .. '.tmp'
+            local f = io.open(tmp, 'w')
+            if not f then return false end
+            f:write(content); f:close()
+            local moved = false
+            if okffi then
+                local okc, res = pcall(function() return ffi.C.MoveFileExA(tmp, path, 9) end)
+                moved = okc and res ~= 0
+            end
+            if not moved then
+                os.remove(path)
+                moved = os.rename(tmp, path) and true or false
+            end
+            return moved
+        end
         local setMap = {
             ['adv.autoroute']    = function(v) ui.autoroute.v = (v ~= 0); cfg.adv.autoroute = (v ~= 0) end,
             ['adv.esp_smart']    = function(v) ui.esp_smart.v = (v ~= 0); cfg.adv.esp_smart = (v ~= 0) end,
@@ -2087,90 +2177,206 @@ function main()
             ['main.hospital']    = function(v) cfg.main.hospital = (v ~= 0) end,
             ['main.hospital_radius'] = function(v) cfg.main.hospital_radius = v end,
         }
-        local function processLine(line)
-            line = line:gsub('\r', ''):gsub('^%s+', ''):gsub('%s+$', '')
-            if line == '' or line:sub(1, 1) == '#' then return end
-            local cmd, rest = line:match('^(%S+)%s*(.*)$')
+        local function runCommand(cmdText)
+            cmdText = cmdText:gsub('\r', ''):gsub('^%s+', ''):gsub('%s+$', '')
+            if cmdText == '' or cmdText:sub(1, 1) == '#' then return true, 'ignored' end
+            local cmd, rest = cmdText:match('^(%S+)%s*(.*)$')
             cmd = (cmd or ''):lower()
             if cmd == 'set' then
                 local key, val = rest:match('^(%S+)%s*=%s*(%S+)$')
                 if key and setMap[key] and tonumber(val) then
                     setMap[key](tonumber(val)); saveCfg()
+                    return true, 'set ' .. key .. '=' .. val
                 end
+                return false, 'неизвестный ключ или значение: ' .. tostring(rest)
             elseif cmd == 'oreadd' then
                 local m = tonumber(rest:match('%d+') or '')
-                if m then oreLib.add(m) end
-            elseif cmd == 'pause' then ui.bot_paused = true
-            elseif cmd == 'resume' then ui.bot_paused = false
+                if m then
+                    local added = oreLib.add(m)
+                    return true, (added and 'добавлена модель ' or 'уже в списке: ') .. tostring(m)
+                end
+                return false, 'нужен номер модели'
+            elseif cmd == 'pause' then
+                ui.bot_paused = true; return true, 'пауза'
+            elseif cmd == 'resume' then
+                ui.bot_paused = false; return true, 'продолжено'
             elseif cmd == 'mine_on' then
                 ui.autoroute.v = true; ui.automine.v = true
-                cfg.adv.autoroute = true; cfg.main.automine = true; ui.bot_paused = false; saveCfg()
+                cfg.adv.autoroute = true; cfg.main.automine = true; ui.bot_paused = false
+                oreLib.stop.reason = nil; oreLib.stop.at = 0; oreLib.stop.detail = nil
+                saveCfg()
+                return true, 'шахта включена (ручной запуск)'
             elseif cmd == 'mine_off' then
                 ui.autoroute.v = false; ui.automine.v = false
                 cfg.adv.autoroute = false; cfg.main.automine = false; saveCfg()
+                return true, 'шахта выключена'
             elseif cmd == 'hospadd' then
                 local hx, hy, hz = getCharCoordinates(PLAYER_PED)
                 oreLib.hosp.add(hx, hy, hz)
-            elseif cmd == 'save' then saveCfg()
+                return true, 'точка больницы добавлена'
+            elseif cmd == 'save' then
+                saveCfg(); return true, 'конфиг сохранён'
+            end
+            return false, 'неизвестная команда: ' .. tostring(cmdText)
+        end
+        local ackDirReady = false
+        local function ensureAckDir()
+            if ackDirReady then return end
+            local probe = io.open(ackDir .. '.probe', 'w')
+            if probe then probe:close(); os.remove(ackDir .. '.probe'); ackDirReady = true; return end
+            os.execute('mkdir "' .. ackDir:gsub('\\$', '') .. '" >nul 2>nul')
+            ackDirReady = true
+        end
+        local function writeAck(id, ok, result)
+            pcall(function()
+                ensureAckDir()
+                local res = tostring(result or ''):gsub('[\r\n]+', ' ')
+                local txt = 'id=' .. id .. '\nok=' .. (ok and '1' or '0') .. '\nresult=' .. res .. '\ntime=' .. tostring(ostime()) .. '\n'
+                atomicWrite(ackDir .. id .. '.txt', txt)
+            end)
+        end
+        local stateOffset = nil
+        do
+            local f = io.open(stateFile, 'r')
+            if f then
+                local s = tonumber(f:read('*n')); f:close()
+                if s and s >= 0 then stateOffset = s end
             end
         end
-        while true do
-            wait(700)
-            local _ok, _err = pcall(function()
-            local f = io.open(cmdFile, 'r')
-            if f then
-                local data = f:read('*a'); f:close()
-                if data and data ~= '' then
-                    for line in data:gmatch('[^\n]+') do processLine(line) end
-                    local w = io.open(cmdFile, 'w'); if w then w:write(''); w:close() end
-                end
+        local function saveOffset(off)
+            stateOffset = off
+            atomicWrite(stateFile, tostring(off))
+        end
+        local function ackExists(id)
+            local af = io.open(ackDir .. id .. '.txt', 'r')
+            if af then af:close(); return true end
+            return false
+        end
+        local function processQueue()
+            local f = io.open(queueFile, 'rb')
+            if not f then return end
+            local size = f:seek('end') or 0
+            local off = stateOffset
+            if off == nil then
+                -- первый запуск без файла состояния: читаем журнал с начала (команды до старта не теряются;
+                -- уже подтверждённые дубли пропускаются по ack-файлам)
+                off = 0
+                saveOffset(off)
             end
-            pcall(function()
-                local px, py, pz = getCharCoordinates(PLAYER_PED)
-                local ready, soon, total = 0, 0, 0
-                local nowS = ostime()
-                local spawnT = tonumber(cfg.main.spawn_time) or 380
-                for k, d in pairs(oreDB) do
-                    total = total + 1
-                    if d.active == true then ready = ready + 1
-                    elseif d.timer == true and d.ct and d.ct > 0 then
-                        local eta = (d.ct + spawnT) - nowS
-                        if eta > -5 and eta <= 60 then soon = soon + 1 end
+            if size < off then off = 0 end
+            if size == off then f:close(); return end
+            f:seek('set', off)
+            local data = f:read(size - off)
+            f:close()
+            if not data or data == '' then return end
+            local pos, consumed = 1, 0
+            while true do
+                local nl = data:find('\n', pos, true)
+                if not nl then break end
+                local line = data:sub(pos, nl - 1):gsub('\r', '')
+                consumed = nl
+                pos = nl + 1
+                if line ~= '' then
+                    local id, cmdText = line:match('^(%S+)%s+(.-)%s*$')
+                    if id and cmdText and cmdText ~= '' then
+                        if not ackExists(id) then
+                            local ok, res = runCommand(cmdText)
+                            writeAck(id, ok, res)
+                            oreLib.log('[CMD] ' .. id .. ' ' .. cmdText .. ' -> ' .. (ok and 'ok' or 'fail') .. ' ' .. tostring(res))
+                        end
                     end
                 end
-                local out = {}
-                local function kv(k, v) out[#out + 1] = k .. '=' .. tostring(v) end
-                kv('alive', 1)
-                kv('paused', ui.bot_paused and 1 or 0)
-                kv('autoroute', ui.autoroute.v and 1 or 0)
-                kv('automine', ui.automine.v and 1 or 0)
-                kv('esp_smart', ui.esp_smart.v and 1 or 0)
-                kv('esp_basic', ui.esp_basic.v and 1 or 0)
-                kv('stats', ui.stats.v and 1 or 0)
-                kv('spawn_time', tonumber(cfg.main.spawn_time) or 380)
-                kv('turn_rate', tonumber(cfg.adv.turn_rate) or 140)
-                kv('walkspeed', ui.walkspeed.v)
-                kv('ore_models', oreLib.str())
-                kv('ores_total', total)
-                kv('ores_ready', ready)
-                kv('ores_soon', soon)
-                do
-                    local mt = 0
-                    for i = 0, 5 do mt = mt + (_G.minedStats and _G.minedStats[i] or 0) end
-                    kv('mined_total', mt)
-                    kv('spawn_samples', spawnSamples.count)
+            end
+            if consumed > 0 then saveOffset(off + consumed) end
+        end
+        local function processLegacy()
+            local f = io.open(legacyCmdFile, 'r')
+            if not f then return end
+            local data = f:read('*a'); f:close()
+            if not data or data == '' then return end
+            for line in data:gmatch('[^\n]+') do
+                line = line:gsub('\r', ''):gsub('^%s+', ''):gsub('%s+$', '')
+                if line ~= '' and line:sub(1, 1) ~= '#' then
+                    local ok, res = runCommand(line)
+                    oreLib.log('[LEGACY-CMD] ' .. line .. ' -> ' .. (ok and 'ok' or 'fail') .. ' ' .. tostring(res))
                 end
-                kv('player_x', string.format('%.2f', px))
-                kv('player_y', string.format('%.2f', py))
-                kv('player_z', string.format('%.2f', pz))
-                kv('route', cfg.routes.active or '')
-                kv('hospital_guard', tobool(cfg.main.hospital) and 1 or 0)
-                kv('hospital_points', #oreLib.hosp.points)
-                kv('in_hospital', oreLib.hosp.isPos(px, py, pz) and 1 or 0)
-                local w = io.open(statusFile, 'w'); if w then w:write(table.concat(out, '\n') .. '\n'); w:close() end
+            end
+            local w = io.open(legacyCmdFile, 'w'); if w then w:write(''); w:close() end
+        end
+        local function buildStatus()
+            local px, py, pz = getCharCoordinates(PLAYER_PED)
+            local ready, soon, total, minedSpots, expired = 0, 0, 0, 0, 0
+            local nowS = ostime()
+            local spawnT = tonumber(cfg.main.spawn_time) or 380
+            local soonW = oreLib.SOON_WINDOW or 180
+            for k, d in pairs(oreDB) do
+                total = total + 1
+                local st, eta = oreLib.spotState(d, nowS, spawnT)
+                if st == 'active' then ready = ready + 1
+                elseif st == 'mined' then
+                    minedSpots = minedSpots + 1
+                    if eta <= soonW then soon = soon + 1 end
+                elseif st == 'expired' then expired = expired + 1 end
+            end
+            local out = {}
+            local function kv(k, v) out[#out + 1] = k .. '=' .. tostring(v) end
+            kv('alive', 1)
+            kv('updated_at', os.time())
+            kv('contract', 2)
+            kv('paused', ui.bot_paused and 1 or 0)
+            kv('autoroute', ui.autoroute.v and 1 or 0)
+            kv('automine', ui.automine.v and 1 or 0)
+            kv('esp_smart', ui.esp_smart.v and 1 or 0)
+            kv('esp_basic', ui.esp_basic.v and 1 or 0)
+            kv('stats', ui.stats.v and 1 or 0)
+            kv('spawn_time', tonumber(cfg.main.spawn_time) or 380)
+            kv('turn_rate', tonumber(cfg.adv.turn_rate) or 140)
+            kv('walkspeed', ui.walkspeed.v)
+            kv('ore_models', oreLib.str())
+            kv('ores_total', total)
+            kv('ores_ready', ready)
+            kv('ores_soon', soon)
+            kv('ores_soon_window', soonW)
+            kv('ores_mined', minedSpots)
+            kv('ores_expired', expired)
+            local mt = 0
+            for i = 0, 5 do mt = mt + (_G.minedStats and _G.minedStats[i] or 0) end
+            kv('mined_total', mt)
+            local tnames = { 'mined_stone', 'mined_bronze', 'mined_silver', 'mined_gold', 'mined_metal' }
+            for i = 1, 5 do kv(tnames[i], (_G.minedStats and _G.minedStats[i]) or 0) end
+            kv('spawn_samples', spawnSamples.count)
+            kv('scan', oreLib.scan.ok and 'ok' or 'error')
+            kv('scan_ok_at', floor(oreLib.scan.lastOkAt or 0))
+            if oreLib.scan.error then kv('scan_error', oreLib.scan.error) end
+            if oreLib.stop.reason then kv('stop_reason', oreLib.stop.reason); kv('stop_at', oreLib.stop.at or 0) end
+            kv('player_x', string.format('%.2f', px))
+            kv('player_y', string.format('%.2f', py))
+            kv('player_z', string.format('%.2f', pz))
+            kv('route', cfg.routes.active or '')
+            kv('hospital_guard', tobool(cfg.main.hospital) and 1 or 0)
+            kv('hospital_points', #oreLib.hosp.points)
+            kv('in_hospital', oreLib.hosp.isPos(px, py, pz) and 1 or 0)
+            return table.concat(out, '\n') .. '\n'
+        end
+        oreLib.log('[API] thread started (contract 2)')
+        local beat = 0
+        while true do
+            wait(300)
+            beat = beat + 1
+            local okLoop, errLoop = pcall(function()
+                local _ok, _err = pcall(processQueue)
+                if not _ok then oreLib.log('[API-ERR] queue: ' .. tostring(_err)) end
+                local _ok2, _err2 = pcall(processLegacy)
+                if not _ok2 then oreLib.log('[API-ERR] legacy: ' .. tostring(_err2)) end
+                local okStatus, statusData = pcall(buildStatus)
+                if okStatus then
+                    atomicWrite(statusFile, statusData)
+                else
+                    oreLib.log('[API-ERR] status: ' .. tostring(statusData))
+                end
+                if beat % 100 == 0 then oreLib.log('[API] alive beat ' .. tostring(beat)) end
             end)
-            end)
-            if not _ok then oreLib.log('[API-ERR] ' .. tostring(_err)) end
+            if not okLoop then oreLib.log('[API-ERR] loop: ' .. tostring(errLoop)) end
         end
     end)
     -- Hospital guard: при смерти/больнице выключаем бота и запоминаем точку больницы
@@ -2237,16 +2443,20 @@ function main()
             local sy     = ry / 2 - 100
             -- Stats change slowly; rebuild the (whole-DB) summary at most twice per second.
             if (osclock() - statsT) > 0.5 then
-                local c, active, waitingCount = 0, 0, 0
+                local c, active, waitingCount, minedCount, expiredCount = 0, 0, 0, 0, 0
                 local now_s     = ostime()
-                local spawnT    = cfg.main.spawn_time or 380
+                local spawnT    = tonumber(cfg.main.spawn_time) or 380
+                local soonW     = oreLib.SOON_WINDOW or 180
                 for k, d in pairs(oreDB) do
                     c = c + 1
-                    if d.ct == 0 then
+                    local st, eta = oreLib.spotState(d, now_s, spawnT)
+                    if st == 'active' then
                         active = active + 1
-                    else
-                        local remain = spawnT - (now_s - d.ct)
-                        if remain > -60 and remain <= 180 then waitingCount = waitingCount + 1 end
+                    elseif st == 'mined' then
+                        minedCount = minedCount + 1
+                        if eta <= soonW then waitingCount = waitingCount + 1 end
+                    elseif st == 'expired' then
+                        expiredCount = expiredCount + 1
                     end
                 end
                 local totalMined = 0
@@ -2276,11 +2486,24 @@ function main()
                 if avgSpawn > 0 then
                     txt = txt .. sfmt(u8'Сред. время респа: %dс (%d замеров)\n', floor(avgSpawn), spawnSamples.count)
                 end
-                txt = txt .. sfmt(u8'Руды в очереди на спавн: %d\n', waitingCount)
+                txt = txt .. sfmt(u8'Руды в очереди на спавн (0–%dс): %d\n', soonW, waitingCount)
                 txt = txt .. sfmt(u8'Всего точек в базе: %d\n', c)
                 txt = txt .. sfmt(u8'Активно (сейчас): %d\n', active)
                 if ui.autoroute.v then
                     txt = txt .. sfmt(u8'Авто-маршрут: цель %s\n', routeTarget and 'есть' or 'нет')
+                end
+                local extraLines = 0
+                if not oreLib.scan.ok then
+                    txt = txt .. u8'Скан пула: ОШИБКА — данные устарели\n'
+                    extraLines = extraLines + 1
+                end
+                if oreLib.stop.reason then
+                    local sreason = oreLib.stop.reason
+                    if sreason == 'admin_freeze' then sreason = u8'заморозка администратором'
+                    elseif sreason == 'admin_spec' then sreason = u8'наблюдение (спек)'
+                    else sreason = tostring(sreason) end
+                    txt = txt .. sfmt(u8'Стоп: %s\n', sreason)
+                    extraLines = extraLines + 1
                 end
                 local lines = 8
                 if income > 0 then lines = lines + 1 end
@@ -2290,6 +2513,7 @@ function main()
                 end
                 if avgSpawn > 0 then lines = lines + 1 end
                 if ui.autoroute.v then lines = lines + 1 end
+                lines = lines + extraLines
                 statsTxt   = txt
                 statsLines = lines
                 statsT     = osclock()
@@ -2390,6 +2614,16 @@ end
 -- ============================================================
 function hook.onServerMessage(color, text)
     if type(text) == 'string' then oreLib.log('[CHAT] ' .. text) end
+    if type(text) == 'string' then
+        local ltA = text:lower()
+        local botOn = ui.autoroute.v or ui.automine.v
+        local cleared = ltA:find('снят') ~= nil or ltA:find('размороз') ~= nil or ltA:find('окончен') ~= nil
+        if botOn and not cleared and (ltA:find('замороз') or ltA:find('заморож') or ltA:find('фриз')) then
+            oreLib.adminStop('admin_freeze', text)
+        elseif botOn and (ltA:find('наблюдает за вами') or ltA:find('следит за вами') or ltA:find('режим наблюдения') or ltA:find('на спек') or ltA:find('спектейт')) then
+            oreLib.adminStop('admin_spec', text)
+        end
+    end
     if type(text) == 'string' and tobool(cfg.main.hospital) then
         local lt = text:lower()
         if (lt:find('больниц') or lt:find('госпитал')) and (ui.autoroute.v or ui.automine.v) then

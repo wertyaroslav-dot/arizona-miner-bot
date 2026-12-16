@@ -25,6 +25,23 @@ input_failsafe: true        # false — отключить аварийную о
 log_level: INFO
 log_file: ""                # например logs/bot.log
 
+# ---- Сессия: отчёт, лимиты, сигналы администратора, профиль шахты ----
+session_report:             # отчёт сессии (JSON + CSV) пишется при остановке
+  enabled: true
+  dir: logs                 # сюда сохраняются logs/session_*.json и logs/session_*.csv
+session_limits:             # необязательные лимиты сессии (по умолчанию выключены)
+  enabled: false
+  max_duration_min: 0       # 0 — без лимита; иначе остановка через N минут
+  max_confirmed: 0          # 0 — без лимита; иначе остановка после N подтверждённых добыч
+  max_consecutive_failures: 0  # 0 — без лимита; иначе после N неудач подряд
+admin_signals:              # фриз / наблюдение администратора (официальные уведомления сервера)
+  enabled: false            # Python-шахтёр читает только память; может следить за логом Lua-скрипта
+  source_file: ""           # например: D:/SteamLibrary/Arizona Games Launcher/bin/arizona/moonloader/config/ai_log.txt
+  freeze_patterns: []       # пусто — встроенные шаблоны ("заморожен", "фриз" и т.п.)
+  spec_patterns: []         # пусто — встроенные ("наблюдает за вами", "следит за вами" и т.п.)
+profile: ""                 # имя профиля шахты из profiles/ (пусто — профиль по умолчанию из config.yaml)
+profiles_dir: profiles      # каталог профилей шахты (маршрут + область поиска + навигация)
+
 hotkeys:                    # читаются глобально (GetAsyncKeyState), в игру не отправляются
   toggle_pause: F9          # пауза / продолжить (также снимает паузу от тревоги)
   stop: F10                 # выход из бота
@@ -114,6 +131,10 @@ tasks:
     look_ahead: 7.0           # «смотреть вперёд» по маршруту, м
     route_file: routes/mine_patrol.json   # маршрут патруля (пусто — без патруля)
     route_loop: true
+    route_arrive: 3.0         # радиус достижения точки маршрута, м
+    confirm_scans: 2          # сколько свежих подряд сканов без руды подтверждают добычу (ошибка чтения не считается)
+    # search_area: {center: [x, y], radius: 40.0}   # необязательная область поиска руды (задаётся профилем)
+    record_file: ""           # JSONL-запись сессии для офлайн-разбора (пусто — не писать); просмотр: python -m bot replay <файл>
     stats_every: 300          # как часто писать в лог число циклов добычи, сек
 
   # ---- Шахта (экранный вариант, без памяти): нужен шаблон templates/mine_prompt.png ----

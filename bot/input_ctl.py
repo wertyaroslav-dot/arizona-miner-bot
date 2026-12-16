@@ -47,6 +47,7 @@ class InputController:
         self.dry_run = dry_run
         self.failsafe = failsafe
         self._log = logger or logging.getLogger("bot.input")
+        self._held: set[str] = set()
         pydirectinput.PAUSE = 0.02
         pydirectinput.FAILSAFE = failsafe
 
@@ -60,19 +61,45 @@ class InputController:
     def _norm(key: str) -> str:
         return _KEY_ALIASES.get(key.lower(), key.lower())
 
+    @property
+    def held_keys(self) -> frozenset[str]:
+        """Клавиши, которые бот зажал и ещё не отпустил."""
+        return frozenset(self._held)
+
+    def is_held(self, key: str) -> bool:
+        return self._norm(key) in self._held
+
     def key_down(self, key: str) -> None:
         key = self._norm(key)
         self._report(f"зажать {key!r}")
+        self._held.add(key)
         if self.dry_run:
             return
         pydirectinput.keyDown(key)
 
     def key_up(self, key: str) -> None:
         key = self._norm(key)
+        if key not in self._held and not self.dry_run:
+            # всё равно отправляем key_up: клавиша могла остаться зажатой с прошлого запуска/сбоя
+            pass
+        self._held.discard(key)
         self._report(f"отпустить {key!r}")
         if self.dry_run:
             return
         pydirectinput.keyUp(key)
+
+    def release_all(self) -> list[str]:
+        """Отпускает все клавиши, зажатые ботом, и сбрасывает флаги удержания."""
+        released = sorted(self._held)
+        self._held.clear()
+        for key in released:
+            self._report(f"отпустить {key!r} (сброс удержания)")
+            if not self.dry_run:
+                try:
+                    pydirectinput.keyUp(key)
+                except Exception:
+                    self._log.exception("не удалось отпустить клавишу %r", key)
+        return released
 
     def key(self, key: str, hold: float = 0.05) -> None:
         key = self._norm(key)

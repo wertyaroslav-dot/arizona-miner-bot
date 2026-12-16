@@ -10,6 +10,8 @@ import time
 import numpy as np
 
 from . import __version__
+from pathlib import Path
+
 from .config import load_config, resolve_path
 from .errors import ConfigError
 
@@ -237,6 +239,153 @@ def cmd_orewatch(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_replay(args: argparse.Namespace) -> int:
+    """Офлайн-воспроизведение записи сессии через настоящую логику выбора цели (без GTA и ввода)."""
+    cfg = load_config(args.config)
+    logger = setup_logging(cfg, args.log_level)
+    from .recording import replay_file
+
+    path = resolve_path(cfg, args.file) if not Path(args.file).is_absolute() else Path(args.file)
+    if not path.exists():
+        logger.error("файл записи не найден: %s", path)
+        return 1
+    try:
+        report = replay_file(path, config_dir=Path(cfg["_config_dir"]), logger=logger)
+    except ValueError as exc:
+        logger.error("%s", exc)
+        return 1
+    print(f"Воспроизведение записи: {path}")
+    print(f"шагов: {report.steps}")
+    print("--- изменения решения ---")
+    for line in report.changes:
+        print(" ", line)
+    print("--- события журнала (причины) ---")
+    for ev in report.events:
+        c = "" if ev.get("coords") is None else f" ({ev['coords'][0]:.1f}, {ev['coords'][1]:.1f}, {ev['coords'][2]:.1f})"
+        print(f"  {ev['time']} {ev['kind']}{c}: {ev['reason']}" + (f" [{ev['detail']}]" if ev.get("detail") else ""))
+    if report.mismatches:
+        print("--- расхождения с записью ---")
+        for m in report.mismatches:
+            print(" ", m)
+    if report.desync:
+        print("--- предупреждения ---")
+        for d in report.desync[:5]:
+            print(" ", d)
+    print("итог:", "OK (решение совпадает с записью)" if not report.mismatches else f"есть расхождения: {len(report.mismatches)}")
+    return 0 if not report.mismatches else 1
+
+
+def cmd_report(args: argparse.Namespace) -> int:
+    """Показать последний отчёт сессии (или указанный файл) и при желании экспортировать CSV."""
+    cfg = load_config(args.config)
+    logger = setup_logging(cfg, args.log_level)
+    import json
+    from .session import ORE_TYPE_KEYS
+
+    report_dir = resolve_path(cfg, "logs")
+    if args.file:
+        path = Path(args.file) if Path(args.file).is_absolute() else resolve_path(cfg, args.file)
+    else:
+        files = sorted(report_dir.glob("session_*.json")) if report_dir.exists() else []
+        if not files:
+            print("Отчётов сессий пока нет (logs/session_*.json).")
+            return 1
+        path = files[-1]
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        logger.error("не удалось прочитать отчёт %s: %s", path, exc)
+        return 1
+    print(f"Отчёт сессии: {path}")
+    print(f"  начало: {data.get('started_at')}  конец: {data.get('ended_at')}")
+    print(f"  длительность: {data.get('duration_s')} с  (движение {data.get('moving_s')} с, простой {data.get('idle_s')} с)")
+    print(f"  подтверждённая добыча: {data.get('confirmed_mined')} ({data.get('confirmed_per_hour')}/ч)")
+    types = data.get("ore_types") or {}
+    if types:
+        print("  по типам: " + ", ".join(f"{k}: {v}" for k, v in types.items()))
+    elif data.get("ore_types_note"):
+        print(f"  по типам: недостоверно — {data.get('ore_types_note')}")
+    print(f"  причина завершения: {data.get('end_reason_label')}")
+    if args.csv:
+        out = Path(args.csv) if Path(args.csv).is_absolute() else resolve_path(cfg, args.csv)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        import csv as _csv
+        header = ["started_at", "ended_at", "duration_s", "moving_s", "idle_s", "confirmed_mined",
+                  "confirmed_per_hour", "end_reason", "end_detail", *[f"ore_{k}" for k in ORE_TYPE_KEYS]]
+        with out.open("w", encoding="utf-8", newline="") as fh:
+            w = _csv.writer(fh)
+            w.writerow(header)
+            w.writerow([data.get("started_at"), data.get("ended_at"), data.get("duration_s"), data.get("moving_s"),
+                        data.get("idle_s"), data.get("confirmed_mined"), data.get("confirmed_per_hour"),
+                        data.get("end_reason"), data.get("end_detail"),
+                        *[types.get(k, "") for k in ORE_TYPE_KEYS]])
+        print(f"  CSV сохранён: {out}")
+    return 0
+
+
+def cmd_profile(args: argparse.Namespace) -> int:
+    """Профили шахты: список, экспорт, импорт, создание снимка config.yaml."""
+    cfg = load_config(args.config)
+    logger = setup_logging(cfg, args.log_level)
+    from .profiles import (DEFAULT_PROFILE_NAME, default_profile_from_config, export_profile, import_profile,
+                           list_profiles, profiles_dir, save_profile)
+
+    d = profiles_dir(cfg)
+    if args.action == "list":
+        print(f"Профили шахты ({d}):")
+        print(f"  {DEFAULT_PROFILE_NAME:<24} Текущий config.yaml (профиль по умолчанию)")
+        for prof in list_profiles(d):
+            print(f"  {prof['name']:<24} {prof.get('description', '')}")
+        return 0
+    if args.action == "export":
+        if not args.out:
+            logger.error("нужен --out FILE")
+            return 2
+        dest = Path(args.out) if Path(args.out).is_absolute() else resolve_path(cfg, args.out)
+        if args.name in ("", DEFAULT_PROFILE_NAME, "default"):
+            import json
+            data = default_profile_from_config(cfg)
+            data["name"] = "config-default"
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+            print(f"экспортирован профиль по умолчанию (config.yaml) → {dest}")
+            return 0
+        try:
+            saved = export_profile(d, args.name, dest)
+        except Exception as exc:  # noqa: BLE001
+            logger.error("%s", exc)
+            return 1
+        print(f"экспортирован профиль {args.name!r} → {saved}")
+        return 0
+    if args.action == "import":
+        if not args.file:
+            logger.error("нужен --file FILE")
+            return 2
+        src = Path(args.file) if Path(args.file).is_absolute() else resolve_path(cfg, args.file)
+        try:
+            prof = import_profile(src, d, name=args.name or None)
+        except Exception as exc:  # noqa: BLE001
+            logger.error("%s", exc)
+            return 1
+        print(f"импортирован профиль {prof['name']!r} → {d}")
+        return 0
+    if args.action == "create":
+        if not args.name:
+            logger.error("нужен --name NAME")
+            return 2
+        data = default_profile_from_config(cfg)
+        data["name"] = args.name
+        data["description"] = args.description or "снимок config.yaml"
+        try:
+            saved = save_profile(d, data)
+        except Exception as exc:  # noqa: BLE001
+            logger.error("%s", exc)
+            return 1
+        print(f"профиль создан: {saved}")
+        return 0
+    return 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--config", default="config.yaml", help="путь к config.yaml (по умолчанию config.yaml)")
@@ -276,6 +425,20 @@ def build_parser() -> argparse.ArgumentParser:
         help="диагностика шахты: показать объекты, которые исчезают/появляются рядом с игроком (поиск модели руды)",
     )
     p_ow.add_argument("--seconds", type=float, default=60.0, help="сколько секунд наблюдать (по умолчанию 60)")
+
+    p_rep = sub.add_parser("replay", parents=[common], help="офлайн-воспроизвести запись сессии шахтёра (без GTA и ввода)")
+    p_rep.add_argument("file", help="файл записи JSONL (например sessions/example_failure.jsonl)")
+
+    p_report = sub.add_parser("report", parents=[common], help="показать последний отчёт сессии и экспортировать CSV")
+    p_report.add_argument("--file", default=None, help="конкретный отчёт session_*.json (по умолчанию — последний из logs/)")
+    p_report.add_argument("--csv", default=None, help="куда сохранить CSV (например logs/report.csv)")
+
+    p_prof = sub.add_parser("profile", parents=[common], help="профили шахты: list | export | import | create")
+    p_prof.add_argument("action", choices=["list", "export", "import", "create"])
+    p_prof.add_argument("--name", default="", help="имя профиля")
+    p_prof.add_argument("--out", default="", help="куда экспортировать (файл .json)")
+    p_prof.add_argument("--file", default="", help="откуда импортировать (файл .json)")
+    p_prof.add_argument("--description", default="", help="описание профиля (create)")
     return parser
 
 
@@ -294,6 +457,9 @@ def main(argv: list[str] | None = None) -> int:
         "pick": cmd_pick,
         "record": cmd_record,
         "orewatch": cmd_orewatch,
+        "replay": cmd_replay,
+        "report": cmd_report,
+        "profile": cmd_profile,
     }
     try:
         return commands[args.command](args)

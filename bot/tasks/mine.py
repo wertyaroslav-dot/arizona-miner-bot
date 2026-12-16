@@ -85,6 +85,7 @@ class MineTask(Task):
 
         self._state = "walking" if self.player is not None else "search"
         self._dig_started = 0.0
+        self._paused_at: float | None = None
         self._ignore_prompt_until = 0.0
         self._next_prompt_check = 0.0
         self._next_stats: float | None = None
@@ -149,6 +150,22 @@ class MineTask(Task):
 
     def activate(self, now: float) -> None:
         if self.player is not None and self._state == "walking" and self.player.paused:
+            self.player.resume(now, self.input)
+
+    def on_pause(self, now: float, reason: str) -> None:
+        # пауза/потеря фокуса/сворачивание: отпускаем клавиши маршрута и замораживаем таймеры
+        if self.player is not None and self._state == "walking":
+            self.player.pause(now, self.input)
+        self._paused_at = now
+
+    def on_resume(self, now: float, reason: str) -> None:
+        if getattr(self, "_paused_at", None) is not None:
+            shift = max(0.0, now - self._paused_at)
+            if self._state == "digging":
+                self._dig_started += shift
+            self._paused_at = None
+        if self.player is not None and self._state == "walking" and self.player.paused:
+            # продолжение с того же места: заново применяем нужные клавиши маршрута
             self.player.resume(now, self.input)
 
     def deactivate(self, now: float) -> None:
