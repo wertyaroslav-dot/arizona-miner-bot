@@ -2004,6 +2004,35 @@ function main()
             if st == 'stuck' then routeBanned[tgtKey] = osclock() + BAN_TIME end
             return st == 'arrived'
         end
+        -- ≈сли ALT нажат, а добыча не пошла (нет анимации BOMBER_plant) дольше 4 с:
+        -- отойти на несколько шагов назад (S) и вернутьс€ к руде (W), затем снова жать ALT.
+        local function stepBackAndReturn(tgtKey)
+            local d = oreDB[tgtKey]
+            setGameKeyState(21, 0)
+            setVirtualKeyDown(18, false)
+            stopMoving()
+            setVirtualKeyDown(0x53, true)           -- S: шаг назад от руды
+            wait(420 + math.random(0, 100))
+            setVirtualKeyDown(0x53, false)
+            wait(120)
+            if d then
+                setVirtualKeyDown(0x57, true)       -- W: обратно к руде
+                wait(440 + math.random(0, 100))
+                setVirtualKeyDown(0x57, false)
+                wait(120)
+                for i = 1, 2 do                      -- доводка, если всЄ ещЄ далеко
+                    local px, py, pz = getCharCoordinates(PLAYER_PED)
+                    if getDist(px, py, pz, d.x, d.y, d.z) > 1.8 then
+                        setVirtualKeyDown(0x57, true); wait(130); setVirtualKeyDown(0x57, false); wait(90)
+                    end
+                end
+            end
+            stopMoving()
+        end
+        -- —редн€€ длительность успешной добычи (по замерам): нужна дл€ порога ЂALT не срабатываетї.
+        -- ≈сли добыча идЄт, руда исчезает за ~7-25 с (зависит от кирки), поэтому порог = 1.5*среднее + 1.5 с
+        -- (минимум 4 с), а не жЄсткие 4 с Ч иначе шаг назад делалс€ бы при каждой нормальной добыче.
+        local mineDurEst = 0
         local function waitAndMine(tgtKey)
             local t = osclock()
             local altT = 0
@@ -2011,15 +2040,32 @@ function main()
             if altGap < 0.25 then altGap = 0.25 end
             local td = oreDB[tgtKey]
             if td then oreLib.log(sfmt('[MINE] start (%.1f,%.1f,%.1f)', td.x, td.y, td.z)) end
+            local stallT = mineDurEst > 0 and (mineDurEst * 1.5 + 1.5) or 8.0
+            if stallT < 4.0 then stallT = 4.0 end
+            local sawAnim = false
+            local attemptT = osclock()
+            local repositions = 0
             while ui.autoroute.v and not ui.bot_paused and oreDB[tgtKey] do
                 if isCharDead(PLAYER_PED) or isCharInAnyCar(PLAYER_PED) then return end
                 if oreDB[tgtKey].active ~= true then
-                    oreLib.log(sfmt('[MINE] done in %.1fs', osclock() - t))
+                    local dur = osclock() - t
+                    oreLib.log(sfmt('[MINE] done in %.1fs', dur))
+                    if dur >= 0.8 and dur < 200.0 then
+                        mineDurEst = (mineDurEst > 0) and (mineDurEst * 0.6 + dur * 0.4) or dur
+                    end
                     return
                 end
                 lastMineKey = tgtKey; lastMineT = osclock()
                 stopMoving()
-                if (osclock() - altT) > (altGap + math.random() * 0.25) then
+                if isCharPlayingAnim(PLAYER_PED, 'BOMBER_plant') then sawAnim = true end
+                if (not sawAnim) and repositions < 2 and (osclock() - attemptT) > stallT then
+                    repositions = repositions + 1
+                    oreLib.log(sfmt('[MINE] добыча не идЄт %.1fс (порог %.1fс) Ч отходим назад и возвращаемс€ (попытка %d)', osclock() - attemptT, stallT, repositions))
+                    stepBackAndReturn(tgtKey)
+                    attemptT = osclock()
+                    altT = 0
+                    sawAnim = false
+                elseif (osclock() - altT) > (altGap + math.random() * 0.25) then
                     setGameKeyState(21, 255)
                     setVirtualKeyDown(18, true)
                     wait(90 + math.random(0, 40))
