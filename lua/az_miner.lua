@@ -867,14 +867,23 @@ function oreLib.groundCorridor(x, y, z, dx, dy, distance)
     return true
 end
 
-function oreLib.cameraStepSafe(key, distance)
-    local x, y, z = getCharCoordinates(PLAYER_PED)
+function oreLib.cameraDirection()
     local cx, cy = getActiveCameraCoordinates()
     local tx, ty = getActiveCameraPointAt()
     local dx, dy = tx - cx, ty - cy
     local length = sqrt(dx * dx + dy * dy)
-    if length < 0.01 then return false end
-    dx, dy = dx / length, dy / length
+    if length < 0.01 then return end
+    return dx / length, dy / length
+end
+
+function oreLib.cameraHeading(dx, dy)
+    return (getHeadingFromVector2d(dx, dy) + 90) % 360
+end
+
+function oreLib.cameraStepSafe(key, distance)
+    local x, y, z = getCharCoordinates(PLAYER_PED)
+    local dx, dy = oreLib.cameraDirection()
+    if not dx then return false end
     if key == 's' then dx, dy = -dx, -dy
     elseif key == 'a' then dx, dy = -dy, dx
     elseif key == 'd' then dx, dy = dy, -dx end
@@ -1985,7 +1994,7 @@ function main()
                 local tx, ty, tz = getActiveCameraPointAt()
                 local dx, dy = tx - cx, ty - cy
                 if abs(dx) + abs(dy) > 0.01 then
-                    curAngle = (getHeadingFromVector2d(dx, dy) + 90) % 360
+                    curAngle = oreLib.cameraHeading(dx, dy)
                 end
             end)
         end
@@ -2014,59 +2023,60 @@ function main()
             end)
             return ok and not hit
         end
-        -- ќбход преп€тствий: если впереди стена/объект/машина Ч ищем свободный угол
-        -- (с Ђпам€тьюї стороны объезда, чтобы не дЄргатьс€ влево-вправо).
-        local avoidSign, avoidUntil = 1, 0
-        local function chooseHeading(cx, cy, cz, dx, dy, withObjects, distance, context)
+        local avoidSign = 1
+        local avoidAngles = {24, 48, 72, 96, 120}
+        local function chooseHeading(cx, cy, cz, dx, dy, withObjects, distance, context, closeApproach)
             local groundDistance = mmin(1.4, distance)
+            local sightDistance = mmin(PROBE, distance)
             if oreLib.groundCorridor(cx, cy, cz, dx, dy, groundDistance) then
-                if rayClearAhead(cx, cy, cz, dx, dy, PROBE, withObjects) then return dx, dy end
+                if rayClearAhead(cx, cy, cz, dx, dy, sightDistance, withObjects) then return dx, dy end
             else
                 oreLib.noteEdge(cx, cy, cz, context)
             end
-            local nowT = osclock()
-            if nowT > avoidUntil then avoidSign = (math.random() < 0.5) and 1 or -1 end
-            local angles = { 24, 48, 72, 96, 120, 145 }
-            for _, mag in ipairs(angles) do
-                local r  = math.rad(mag * avoidSign)
-                local rx = dx * math.cos(r) - dy * math.sin(r)
-                local ry = dx * math.sin(r) + dy * math.cos(r)
-                if rayClearAhead(cx, cy, cz, rx, ry, PROBE, withObjects)
-                    and oreLib.groundCorridor(cx, cy, cz, rx, ry, groundDistance) then
-                    avoidSign = (avoidSign >= 0) and 1 or -1
-                    avoidUntil = nowT + 0.9
-                    return rx, ry
+            for _, mag in ipairs(avoidAngles) do
+                if closeApproach and mag > 48 then break end
+                for _, sign in ipairs({avoidSign, -avoidSign}) do
+                    local r = math.rad(mag * sign)
+                    local rx = dx * math.cos(r) - dy * math.sin(r)
+                    local ry = dx * math.sin(r) + dy * math.cos(r)
+                    if rayClearAhead(cx, cy, cz, rx, ry, sightDistance, withObjects)
+                        and oreLib.groundCorridor(cx, cy, cz, rx, ry, groundDistance) then
+                        avoidSign = sign
+                        return rx, ry
+                    end
                 end
             end
-            for _, mag in ipairs(angles) do
-                local r  = math.rad(-mag * avoidSign)
-                local rx = dx * math.cos(r) - dy * math.sin(r)
-                local ry = dx * math.sin(r) + dy * math.cos(r)
-                if rayClearAhead(cx, cy, cz, rx, ry, PROBE, withObjects)
-                    and oreLib.groundCorridor(cx, cy, cz, rx, ry, groundDistance) then
-                    avoidSign = -avoidSign
-                    avoidUntil = nowT + 0.9
-                    return rx, ry
-                end
-            end
-            return nil
         end
-        local function steerAndMove(cx, cy, cz, vx, vy, distance, allowSprint, context)
+        local function faceDirection(vx, vy)
+            local ux, uy = oreLib.cameraDirection()
+            local desired = oreLib.cameraHeading(vx, vy)
+            if ux then
+                local actual = oreLib.cameraHeading(ux, uy)
+                local correction = (desired - actual + 180) % 360 - 180
+                setTargetAngle(curAngle + correction)
+            else
+                setTargetAngle(desired)
+            end
+            smoothCam()
+            ux, uy = oreLib.cameraDirection()
+            return ux and ux * vx + uy * vy or -1
+        end
+
+        local function steerAndMove(cx, cy, cz, vx, vy, distance, allowSprint, context, closeApproach)
             if not vx or not vy or abs(vx) + abs(vy) < 0.001 then
                 stopMoving()
                 return 'blocked'
             end
-            setTargetAngle(getHeadingFromVector2d(vx, vy))
-            smoothCam()
-            local adiff = abs(((tgtAngle - curAngle + 180) % 360) - 180)
-            if adiff > (movingForward and 40 or 25) then
+            local alignment = faceDirection(vx, vy)
+            local minAlignment = closeApproach and (movingForward and 0.97 or 0.985)
+                or (movingForward and 0.91 or 0.96)
+            if alignment < minAlignment then
                 stopMoving()
                 return 'turning'
             end
             -- The camera can still be turning. Check the actual heading before W.
             if not oreLib.cameraStepSafe('w', mmin(1.4, distance)) then
                 stopMoving()
-                if adiff > 5 then return 'turning' end
                 oreLib.noteEdge(cx, cy, cz, context)
                 return 'blocked'
             end
@@ -2078,27 +2088,29 @@ function main()
                 oreLib.noteEdge(cx, cy, cz, context)
                 return 'blocked'
             end
-            local sprint = allowSprint and distance > 6 and adiff < 18
+            local sprint = allowSprint and distance > 6 and alignment >= 0.98
                 and oreLib.cameraStepSafe('w', 3.2)
             movingForward = true
             setGameKeyState(1, sprint and -255 or -128)
             setGameKeyState(16, sprint and 1 or 0)
             return 'moving'
         end
-        local function nearbyReadyOreKey(px, py, pz)
+        local function nearbyReadyOreKey(px, py, pz, radius)
             if not freshOreScan() then return nil end
             local clk = osclock()
             local best, bestD = nil, 1e9
             local charsList = nil
             for k, d in pairs(oreDB) do
-                if d.active == true and math.abs(d.z - pz) < 4.5 then
+                local dz = abs(d.z - pz)
+                if d.active == true and dz < (radius and 1.8 or 4.5) then
                     local ban = routeBanned[k]
                     if (not ban or clk >= ban) then
                         local dist = getDist(px, py, pz, d.x, d.y, d.z)
-                        if dist < DETOUR_RADIUS and dist < bestD then
+                        local score = dist + (dz > 1.8 and 8 or 0)
+                        if dist < (radius or DETOUR_RADIUS) and score < bestD then
                             if not charsList then charsList = getAllChars() end
                             if not isOreOccupied(d.x, d.y, d.z, charsList) then
-                                bestD = dist; best = k
+                                bestD = score; best = k
                             end
                         end
                     end
@@ -2115,60 +2127,64 @@ function main()
             end
             return bi
         end
-        -- Run to a coordinate (camera-steer + eyes). watchOre=true -> returns 'ore'
-        -- (detourKey set) when a ready ore appears nearby. Returns a status string.
-        local function runToCoord(tx, ty, tz, arriveDist, watchOre, checkOccupied, targetKey)
-            local lastDist, lastCheck, startT, oreT, bounces = 1e9, osclock(), osclock(), 0, 0
+        local function runToCoord(tx, ty, tz, arriveDist, retarget, targetKey)
+            local started = osclock()
+            local bestDist, lastProgress, lastOreCheck = math.huge, started, -math.huge
+            local sideStepUsed = false
             while canNavigate() do
+                local now = osclock()
                 local cx, cy, cz = getCharCoordinates(PLAYER_PED)
-                local dd = getDist(cx, cy, cz, tx, ty, tz)
-                if targetKey and not freshOreScan() then stopMoving(); return 'abort' end
-                if dd <= arriveDist then stopMoving(); return 'arrived' end
-                if checkOccupied and (osclock() - oreT) > 0.5 then
-                    oreT = osclock()
-                    if isOreOccupied(tx, ty, tz) then stopMoving(); return 'abort' end
-                    if targetKey and oreDB[targetKey] and oreDB[targetKey].active ~= true then
-                        stopMoving(); return 'abort'
-                    end
-                end
-                if watchOre and (osclock() - oreT) > 0.3 then
-                    oreT = osclock()
-                    local k = nearbyReadyOreKey(cx, cy, cz)
-                    if k then detourKey = k; stopMoving(); return 'ore' end
-                end
                 local dx, dy = tx - cx, ty - cy
-                local dl = sqrt(dx * dx + dy * dy)
-                if dl > 0 then dx, dy = dx / dl, dy / dl end
-                local vx, vy = chooseHeading(cx, cy, cz, dx, dy, dd > 6.0, dd, 'ore')
-                local movement = steerAndMove(cx, cy, cz, vx, vy, dd, dd > 6.0, 'ore')
-                if movement == 'blocked' then stopMoving(); return 'stuck' end
-                if movement == 'turning' then
-                    lastDist, lastCheck = dd, osclock()
-                end
-                if (osclock() - lastCheck) >= STUCK_CHECK then
-                    local progress = lastDist - dd
-                    if progress < STUCK_MIN_MOVE then
-                        bounces = bounces + 1
-                        if bounces >= MAX_BOUNCE then stopMoving(); return 'stuck' end
-                        recoverSideways((bounces % 2 == 0) and -128 or 128)
-                        avoidSign = -avoidSign
-                    else
-                        bounces = 0
+                local distance = sqrt(dx * dx + dy * dy)
+                local dz = abs(tz - cz)
+                if not freshOreScan() then stopMoving(); return 'abort' end
+                if not oreDB[targetKey] or not oreDB[targetKey].active then stopMoving(); return 'gone' end
+
+                if now - lastOreCheck >= 0.4 then
+                    lastOreCheck = now
+                    if isOreOccupied(tx, ty, tz) then stopMoving(); return 'occupied' end
+                    if retarget and distance > 7 then
+                        local closeOre = nearbyReadyOreKey(cx, cy, cz, 5)
+                        if closeOre and closeOre ~= targetKey then stopMoving(); return 'retarget' end
                     end
-                    lastDist = dd; lastCheck = osclock()
                 end
-                if (osclock() - startT) > 14.0 then stopMoving(); return 'timeout' end  -- anti-freeze
+
+                local closeApproach = distance < 6
+                if distance > 0.01 then dx, dy = dx / distance, dy / distance end
+                if distance <= arriveDist and dz <= 1.8
+                    and (distance <= 0.2 or rayClearAhead(cx, cy, cz, dx, dy, distance, false)) then
+                    stopMoving()
+                    if distance <= 0.3 then return 'arrived' end
+                    if faceDirection(dx, dy) >= 0.97 then return 'arrived' end
+                else
+                    local vx, vy = chooseHeading(cx, cy, cz, dx, dy, not closeApproach, distance, 'ore', closeApproach)
+                    local movement = steerAndMove(cx, cy, cz, vx, vy, distance, not closeApproach, 'ore', closeApproach)
+                    if movement == 'blocked' then return 'stuck' end
+                end
+
+                local remaining = sqrt(distance * distance + dz * dz)
+                if remaining < bestDist - 0.25 then
+                    bestDist, lastProgress = remaining, now
+                elseif now - lastProgress > 3.5 then
+                    if closeApproach or sideStepUsed then stopMoving(); return 'stuck' end
+                    sideStepUsed, lastProgress = true, now
+                    recoverSideways(avoidSign < 0 and -128 or 128)
+                    avoidSign = -avoidSign
+                end
+                if now - started > 18 then stopMoving(); return 'timeout' end
                 wait(0)
             end
             stopMoving(); return 'abort'
         end
-        local function walkToOre(tgtKey)
+
+        local function walkToOre(tgtKey, keepTarget)
             local d = oreDB[tgtKey]
-            if not d then return false end
-            if d.active ~= true then return false end
-            if isOreOccupied(d.x, d.y, d.z) then routeBanned[tgtKey] = osclock() + 6.0; return false end
-            local st = runToCoord(d.x, d.y, d.z, 1.5, false, true, tgtKey)
+            if not d or not d.active then return false end
+            local st = runToCoord(d.x, d.y, d.z, 2.5, not keepTarget, tgtKey)
             if st == 'stuck' or st == 'timeout' then routeBanned[tgtKey] = osclock() + BAN_TIME end
+            if st == 'occupied' then routeBanned[tgtKey] = osclock() + 6 end
+            if st == 'retarget' then routeBanned[tgtKey] = osclock() + 1 end
+            oreLib.log(sfmt('[TARGET] %s: %s (%.1f, %.1f, %.1f)', tgtKey, st, d.x, d.y, d.z))
             return st == 'arrived'
         end
         local function stepBackAndReturn(tgtKey)
@@ -2180,7 +2196,7 @@ function main()
             wait(250)
             setGameKeyState(1, 0)
             if canNavigate() and freshOreScan() and d.active then
-                runToCoord(d.x, d.y, d.z, 1.0, false, true, tgtKey)
+                runToCoord(d.x, d.y, d.z, 1.0, false, tgtKey)
             end
         end
         local mineDurEst = 0
@@ -2286,7 +2302,7 @@ function main()
                         return 'too_far'
                     end
                     syncCamAngle()
-                    local arrived = walkToOre(tgtKey)
+                    local arrived = walkToOre(tgtKey, true)
                     if attempt.rewardAt then return 'rewarded' end
                     if not routeAllowed() then return 'stopped' end
                     if arrived and oreDB[tgtKey] == td then return 'arrived' end
