@@ -160,6 +160,8 @@ local oreLib = {
     scan = { ok = true, error = nil, lastOkAt = 0 },
     forecastToggle = imgui.ImBool(tobool(cfg.adv.forecast_patrol)),
     stop = { reason = nil, at = 0, detail = nil },
+    recovery = { untilAt = 0 },
+    lastDigAttempt = -math.huge,
     patrol = { mode = 'idle' },
     summary = { ready = 0, soon = 0, mined = 0 },
 }
@@ -265,7 +267,19 @@ do
         end
         return false
     end
-    function H.disable(reason)
+    function oreLib.releaseInput()
+        pcall(function()
+            setGameKeyState(1, 0); setGameKeyState(16, 0); setGameKeyState(2, 0); setGameKeyState(21, 0)
+            setVirtualKeyDown(18, false)
+            setVirtualKeyDown(0x20, false)
+            setVirtualKeyDown(0x53, false)
+            setVirtualKeyDown(0x57, false)
+        end)
+    end
+    function H.disable(code, reason)
+        if oreLib.stop.reason then return end
+        oreLib.stop = {reason = code, at = ostime(), detail = reason}
+        oreLib.releaseInput()
         ui.autoroute.v = false; ui.automine.v = false
         cfg.adv.autoroute = false; cfg.main.automine = false
         ui.bot_paused = false
@@ -827,6 +841,19 @@ local minetex = false
 local lastMineKey, lastMineT = nil, 0
 local lastRewardKey, lastRewardT = nil, 0
 
+function oreLib.playerUnsteady()
+    return isCharPlayingAnim(PLAYER_PED, 'FALL_fall')
+        or isCharPlayingAnim(PLAYER_PED, 'FALL_collapse')
+        or isCharPlayingAnim(PLAYER_PED, 'KO_shot_front')
+        or isCharPlayingAnim(PLAYER_PED, 'KO_skid_front')
+        or isCharPlayingAnim(PLAYER_PED, 'KO_skid_back')
+end
+
+function oreLib.digInterrupted(distance, lastAnimationAt, now)
+    if distance > 3.5 then return 'displaced' end
+    if lastAnimationAt and now - lastAnimationAt >= 0.7 then return 'animation_interrupted' end
+end
+
 local function freshOreScan()
     return oreLib.scan.ok and oreLib.scan.lastOkAt > 0 and osclock() - oreLib.scan.lastOkAt < 2.0
 end
@@ -1179,6 +1206,11 @@ function imgui.OnDrawFrame()
     end
     local patrol = oreLib.patrol
     local stats = oreLib.summary
+    if not running and oreLib.stop.detail and oreLib.stop.detail ~= '' then
+        imgui.TextWrapped(sfmt(u8'Причина остановки: %s', u8(oreLib.stop.detail)))
+    elseif running and osclock() < oreLib.recovery.untilAt then
+        imgui.TextColored(COL_WARN, u8'Добыча прервана, восстанавливаюсь')
+    end
     local routeName = cfg.routes.active ~= '' and u8(cfg.routes.active) or u8'Встроенный'
     imgui.TextWrapped(sfmt(u8'Маршрут: %s', routeName))
     imgui.TextColored(NEON1, sfmt(u8'Точек в базе: %d', oreCount))
@@ -1539,13 +1571,7 @@ oreLib.adminStop = function(code, text)
     oreLib.stop.reason = code
     oreLib.stop.at = os.time()
     oreLib.stop.detail = tostring(text or '')
-    pcall(function()
-        setGameKeyState(1, 0); setGameKeyState(16, 0); setGameKeyState(2, 0); setGameKeyState(21, 0)
-        setVirtualKeyDown(18, false)
-        setVirtualKeyDown(0x20, false)
-        setVirtualKeyDown(0x53, false)
-        setVirtualKeyDown(0x57, false)
-    end)
+    oreLib.releaseInput()
     ui.autoroute.v = false; ui.automine.v = false
     cfg.adv.autoroute = false; cfg.main.automine = false
     ui.bot_paused = false
@@ -1572,7 +1598,14 @@ function main()
         local on = not (ui.autoroute.v and ui.automine.v)
         ui.autoroute.v = on; ui.automine.v = on
         cfg.adv.autoroute = on; cfg.main.automine = on; saveCfg()
-        if on then ui.bot_paused = false end
+        oreLib.recovery.untilAt = 0
+        if on then
+            oreLib.lastDigAttempt = -math.huge
+            ui.bot_paused = false
+            oreLib.stop.reason = nil; oreLib.stop.at = 0; oreLib.stop.detail = nil
+        else
+            oreLib.releaseInput()
+        end
         if on then
             sampAddChatMessage(u8:decode(u8'{00FF00}[Miner] Шахта ВКЛ: бег по кругу + авто-ALT. /bot - пауза, /miner - меню.'), -1)
         else
@@ -1593,6 +1626,9 @@ function main()
             ui.bot_paused and u8'ДА' or u8'НЕТ',
             oreLib.str(), oreCount)
         sampAddChatMessage(u8:decode(line), -1)
+        if oreLib.stop.detail and oreLib.stop.detail ~= '' then
+            sampAddChatMessage('{FFAA00}[Miner] ' .. oreLib.stop.detail, -1)
+        end
     end)
     sampRegisterChatCommand('oreadd', function(arg)
         local m = tonumber(tostring(arg or ''):match('%d+') or '')
@@ -1816,7 +1852,10 @@ function main()
         local lastMine = 0
         while true do
             wait(50)
-            if freshOreScan() and ui.automine.v and not ui.autoroute.v and not ui.bot_paused and not isCharDead(PLAYER_PED) and not isCharInAnyCar(PLAYER_PED) then
+            if freshOreScan() and ui.automine.v and not ui.autoroute.v and not ui.bot_paused
+                and not isCharDead(PLAYER_PED) and not isCharInAnyCar(PLAYER_PED)
+                and not oreLib.playerUnsteady() and not sampIsChatInputActive()
+                and not sampIsDialogActive() and not isPauseMenuActive() then
                 local px, py, pz = getCharCoordinates(PLAYER_PED)
                 -- Only scan the grid cells around the player (ore must be < 3m).
                 local near = false
@@ -1842,10 +1881,12 @@ function main()
                 local sx, sy, sz = getCharVelocity(PLAYER_PED)
                 local speed      = sqrt(sx*sx + sy*sy)
                 if trigger and speed < 0.05 and not isCharPlayingAnim(PLAYER_PED, 'BOMBER_plant') then
+                    oreLib.lastDigAttempt = now
                     setGameKeyState(21, 255)
                     setVirtualKeyDown(18, true)
                     wait(100)
                     setVirtualKeyDown(18, false)
+                    setGameKeyState(21, 0)
                     lastMine = osclock()
                 end
             end
@@ -1865,6 +1906,10 @@ function main()
                 and not isCharInAnyCar(PLAYER_PED) and not sampIsChatInputActive()
                 and not sampIsDialogActive() and not isPauseMenuActive()
         end
+        local function canNavigate()
+            return routeAllowed() and osclock() >= oreLib.recovery.untilAt and not oreLib.playerUnsteady()
+        end
+
         local function setTargetAngle(a)
             tgtAngle = a
             while tgtAngle > 360 do tgtAngle = tgtAngle - 360 end
@@ -2010,12 +2055,7 @@ function main()
         -- (detourKey set) when a ready ore appears nearby. Returns a status string.
         local function runToCoord(tx, ty, tz, arriveDist, watchOre, checkOccupied, targetKey)
             local lastDist, lastCheck, startT, oreT, bounces = 1e9, osclock(), osclock(), 0, 0
-            while ui.autoroute.v and not ui.bot_paused do
-                if isCharDead(PLAYER_PED) or isCharInAnyCar(PLAYER_PED)
-
-                   or sampIsChatInputActive() or sampIsDialogActive() or isPauseMenuActive() then
-                    stopMoving(); return 'abort'
-                end
+            while canNavigate() do
                 local cx, cy, cz = getCharCoordinates(PLAYER_PED)
                 local dd = getDist(cx, cy, cz, tx, ty, tz)
                 if targetKey and not freshOreScan() then stopMoving(); return 'abort' end
@@ -2048,7 +2088,7 @@ function main()
                         if bounces >= MAX_BOUNCE then stopMoving(); return 'stuck' end
                         stopMoving()
                         setVirtualKeyDown(0x20, true); wait(60); setVirtualKeyDown(0x20, false)  -- hop
-                        if not routeAllowed() then stopMoving(); return 'abort' end
+                        if not canNavigate() then stopMoving(); return 'abort' end
                         setGameKeyState(2, (bounces % 2 == 0) and -128 or 128)
                         wait(300); setGameKeyState(2, 0)
                         avoidSign = -avoidSign
@@ -2068,7 +2108,7 @@ function main()
             if d.active ~= true then return false end
             if isOreOccupied(d.x, d.y, d.z) then routeBanned[tgtKey] = osclock() + 6.0; return false end
             local st = runToCoord(d.x, d.y, d.z, 1.5, false, true, tgtKey)
-            if st == 'stuck' then routeBanned[tgtKey] = osclock() + BAN_TIME end
+            if st == 'stuck' or st == 'timeout' then routeBanned[tgtKey] = osclock() + BAN_TIME end
             return st == 'arrived'
         end
         -- Если ALT нажат, а добыча не пошла (нет анимации BOMBER_plant) дольше 4 с:
@@ -2078,19 +2118,19 @@ function main()
             setGameKeyState(21, 0)
             setVirtualKeyDown(18, false)
             stopMoving()
-            if not routeAllowed() or not freshOreScan() then return end
+            if not canNavigate() or not freshOreScan() then return end
             setVirtualKeyDown(0x53, true)           -- S: шаг назад от руды
             wait(420 + math.random(0, 100))
             setVirtualKeyDown(0x53, false)
             wait(120)
-            if d and routeAllowed() and freshOreScan() then
+            if d and canNavigate() and freshOreScan() then
                 setVirtualKeyDown(0x57, true)       -- W: обратно к руде
                 wait(440 + math.random(0, 100))
                 setVirtualKeyDown(0x57, false)
                 wait(120)
                 for i = 1, 2 do                      -- доводка, если всё ещё далеко
                     local px, py, pz = getCharCoordinates(PLAYER_PED)
-                    if not routeAllowed() or not freshOreScan() then break end
+                    if not canNavigate() or not freshOreScan() then break end
                     if getDist(px, py, pz, d.x, d.y, d.z) > 1.8 then
                         setVirtualKeyDown(0x57, true); wait(130); setVirtualKeyDown(0x57, false); wait(90)
                     end
@@ -2111,11 +2151,10 @@ function main()
             if td then oreLib.log(sfmt('[MINE] start (%.1f,%.1f,%.1f)', td.x, td.y, td.z)) end
             local stallT = mineDurEst > 0 and (mineDurEst * 1.5 + 1.5) or 8.0
             if stallT < 4.0 then stallT = 4.0 end
-            local sawAnim = false
+            local lastAnimationAt
             local attemptT = osclock()
             local repositions = 0
             while routeAllowed() and freshOreScan() and oreDB[tgtKey] do
-                if isCharDead(PLAYER_PED) or isCharInAnyCar(PLAYER_PED) then return end
                 if oreDB[tgtKey].active ~= true then
                     local dur = osclock() - t
                     oreLib.log(sfmt('[MINE] done in %.1fs', dur))
@@ -2124,17 +2163,30 @@ function main()
                     end
                     return
                 end
+                local now = osclock()
+                local px, py, pz = getCharCoordinates(PLAYER_PED)
+                local animating = isCharPlayingAnim(PLAYER_PED, 'BOMBER_plant')
+                if animating then lastAnimationAt = now end
+                local distance = getDist(px, py, pz, td.x, td.y, td.z)
+                local interruption = oreLib.playerUnsteady() and 'knockdown'
+                    or oreLib.digInterrupted(distance, lastAnimationAt, now)
                 stopMoving()
-                if isCharPlayingAnim(PLAYER_PED, 'BOMBER_plant') then sawAnim = true end
-                if (not sawAnim) and repositions < 2 and (osclock() - attemptT) > stallT then
+                if interruption then
+                    oreLib.releaseInput()
+                    oreLib.recovery.untilAt = now + 1.0
+                    routeBanned[tgtKey] = now + 4.0
+                    oreLib.log(sfmt('[RECOVERY] %s: цель %s, дистанция %.1f м', interruption, tgtKey, distance))
+                    return
+                end
+                if not lastAnimationAt and repositions < 2 and now - attemptT > stallT then
                     repositions = repositions + 1
                     oreLib.log(sfmt('[MINE] добыча не идёт %.1fс (порог %.1fс) — отходим назад и возвращаемся (попытка %d)', osclock() - attemptT, stallT, repositions))
                     stepBackAndReturn(tgtKey)
                     attemptT = osclock()
                     altT = 0
-                    sawAnim = false
-                elseif (osclock() - altT) > (altGap + math.random() * 0.25) then
-                    lastMineKey, lastMineT = tgtKey, osclock()
+                elseif not lastAnimationAt and now - altT > altGap + math.random() * 0.25 then
+                    lastMineKey, lastMineT = tgtKey, now
+                    oreLib.lastDigAttempt = now
                     setGameKeyState(21, 255)
                     setVirtualKeyDown(18, true)
                     wait(90 + math.random(0, 40))
@@ -2169,12 +2221,7 @@ function main()
             local lpx, lpy  = getCharCoordinates(PLAYER_PED)
             local oreT, bounces = 0, 0
             local idxTimer, prevIdx, bestDistance = osclock(), routeIdx, math.huge
-            while ui.autoroute.v and not ui.bot_paused do
-                if isCharDead(PLAYER_PED) or isCharInAnyCar(PLAYER_PED)
-
-                   or sampIsChatInputActive() or sampIsDialogActive() or isPauseMenuActive() then
-                    stopMoving(); return 'abort'
-                end
+            while canNavigate() do
                 if #MINE_ROUTE == 0 then stopMoving(); return 'abort' end
                 if plannedRoute ~= MINE_ROUTE or routeIdx > #MINE_ROUTE then
                     local x, y, z = getCharCoordinates(PLAYER_PED)
@@ -2271,7 +2318,7 @@ function main()
                         bounces = bounces + 1
                         stopMoving()
                         setVirtualKeyDown(0x20, true); wait(60); setVirtualKeyDown(0x20, false)   -- hop
-                        if not routeAllowed() then stopMoving(); return 'abort' end
+                        if not canNavigate() then stopMoving(); return 'abort' end
                         setGameKeyState(2, (bounces % 2 == 0) and -128 or 128); wait(250); setGameKeyState(2, 0)
                         if bounces >= MAX_BOUNCE then
                             if plan then forecastBlocked[plan.key] = ostime() + 45 end
@@ -2293,12 +2340,7 @@ function main()
         -- ---- hybrid main loop ----
         local resync, wasActive = true, false
         while true do
-            if ui.autoroute.v and not ui.bot_paused
-               and not isCharDead(PLAYER_PED)
-               and not isCharInAnyCar(PLAYER_PED)
-               and not sampIsChatInputActive()
-               and not sampIsDialogActive()
-               and not isPauseMenuActive() then
+            if canNavigate() then
                 local px, py, pz = getCharCoordinates(PLAYER_PED)
                 if not wasActive then resync = true; wasActive = true; syncCamAngle() end
                 local oreKey = nearbyReadyOreKey(px, py, pz)
@@ -2440,16 +2482,18 @@ function main()
                 end
                 return false, 'нужен номер модели'
             elseif cmd == 'pause' then
-                ui.bot_paused = true; return true, 'пауза'
+                ui.bot_paused = true; oreLib.releaseInput(); return true, 'пауза'
             elseif cmd == 'resume' then
                 ui.bot_paused = false; return true, 'продолжено'
             elseif cmd == 'mine_on' then
                 ui.autoroute.v = true; ui.automine.v = true
                 cfg.adv.autoroute = true; cfg.main.automine = true; ui.bot_paused = false
                 oreLib.stop.reason = nil; oreLib.stop.at = 0; oreLib.stop.detail = nil
+                oreLib.recovery.untilAt = 0
                 saveCfg()
                 return true, 'шахта включена (ручной запуск)'
             elseif cmd == 'mine_off' then
+                oreLib.releaseInput()
                 ui.autoroute.v = false; ui.automine.v = false
                 cfg.adv.autoroute = false; cfg.main.automine = false; saveCfg()
                 return true, 'шахта выключена'
@@ -2601,7 +2645,12 @@ function main()
             kv('scan', oreLib.scan.ok and 'ok' or 'error')
             kv('scan_ok_at', floor(oreLib.scan.lastOkAt or 0))
             if oreLib.scan.error then kv('scan_error', oreLib.scan.error) end
-            if oreLib.stop.reason then kv('stop_reason', oreLib.stop.reason); kv('stop_at', oreLib.stop.at or 0) end
+            if oreLib.stop.reason then
+                kv('stop_reason', oreLib.stop.reason)
+                kv('stop_at', oreLib.stop.at or 0)
+                kv('stop_detail', (oreLib.stop.detail or ''):gsub('[\r\n]+', ' '))
+            end
+            kv('recovering', osclock() < oreLib.recovery.untilAt and 1 or 0)
             kv('player_x', string.format('%.2f', px))
             kv('player_y', string.format('%.2f', py))
             kv('player_z', string.format('%.2f', pz))
@@ -2655,23 +2704,22 @@ function main()
                         deadAt = osclock()
                         deadX, deadY, deadZ = px, py, pz
                         if ui.autoroute.v or ui.automine.v then
-                            oreLib.hosp.disable('Вы погибли — бот выключен (больница)')
+                            oreLib.hosp.disable('death', 'Вы погибли — бот выключен')
                         end
                     end
                 elseif wasDead then
                     wasDead = false
                     -- если после смерти персонажа перенесло в другое место — это и есть больница, запоминаем
-                    if deadAt and (osclock() - deadAt) < 180 and getDist(px, py, pz, deadX, deadY, deadZ) > 30.0 then
+                    if deadAt and (osclock() - deadAt) < 180 and not oreLib.inMine(px, py, pz)
+                        and getDist(px, py, pz, deadX, deadY, deadZ) > 30.0 then
                         oreLib.hosp.add(px, py, pz)
                     end
                     if ui.autoroute.v or ui.automine.v then
-                        oreLib.hosp.disable('Вы в больнице — бот выключен')
-                    else
-                        sampAddChatMessage(u8:decode(u8'{FFAA00}[Miner] Вы в больнице — бот выключен. /mine - включить снова.'), -1)
+                        oreLib.hosp.disable('hospital', 'После смерти бот выключен')
                     end
-                elseif oreLib.hosp.isPos(px, py, pz) then
+                elseif not oreLib.inMine(px, py, pz) and oreLib.hosp.isPos(px, py, pz) then
                     if ui.autoroute.v or ui.automine.v then
-                        oreLib.hosp.disable('Вы в больнице — бот выключен')
+                        oreLib.hosp.disable('hospital', 'Вы в больнице — бот выключен')
                     end
                 end
             end
@@ -2874,6 +2922,23 @@ end
 -- ============================================================
 -- Hook: auto-respond to incoming /b chat messages
 -- ============================================================
+function oreLib.lowerGameText(text)
+    -- SA-MP chat uses CP1251. Lua's string.lower may only handle ASCII.
+    return (text:lower():gsub('[\192-\223]', function(char)
+        return string.char(char:byte() + 32)
+    end):gsub('\168', '\184'))
+end
+
+function oreLib.isHospitalNotice(text)
+    return text:find('вы попали в больниц', 1, true) or text:find('вы находитесь в больниц', 1, true)
+        or text:find('вас доставили в больниц', 1, true) or text:find('вас доставили в госпитал', 1, true)
+end
+
+function oreLib.isMissingToolNotice(text)
+    return (text:find('купить у лари', 1, true) or text:find('купите у лари', 1, true))
+        and (text:find('инструмент', 1, true) or text:find('кирк', 1, true))
+end
+
 function hook.onServerMessage(color, text)
     if type(text) == 'string' then oreLib.log('[CHAT] ' .. text) end
     if type(text) == 'string' then
@@ -2887,18 +2952,19 @@ function hook.onServerMessage(color, text)
         end
     end
     if type(text) == 'string' and tobool(cfg.main.hospital) then
-        local lt = text:lower()
-        if (lt:find('больниц') or lt:find('госпитал')) and (ui.autoroute.v or ui.automine.v) then
+        local lt = oreLib.lowerGameText(text)
+        if oreLib.isHospitalNotice(lt) and (ui.autoroute.v or ui.automine.v) then
             local hx, hy, hz = getCharCoordinates(PLAYER_PED)
-            if not oreLib.inMine(hx, hy, hz) then oreLib.hosp.add(hx, hy, hz) end
-            oreLib.hosp.disable('Вы попали в больницу — бот выключен')
+            if not oreLib.inMine(hx, hy, hz) then
+                oreLib.hosp.disable('hospital', 'Получено сообщение о госпитализации')
+            end
         end
     end
     if type(text) == 'string' and (ui.autoroute.v or ui.automine.v) then
-        local lt2 = text:lower()
-        if lt2:find('инструмент') and (lt2:find('лари') or lt2:find('купить')) then
+        local lt2 = oreLib.lowerGameText(text)
+        if osclock() - oreLib.lastDigAttempt < 4 and oreLib.isMissingToolNotice(lt2) then
             oreLib.log('[NOTOOL] ' .. text)
-            oreLib.hosp.disable('Нет кирки для добычи (купите у Лари) — бот выключен')
+            oreLib.hosp.disable('missing_tool', 'Нет кирки для добычи (купите у Лари)')
             return
         end
     end

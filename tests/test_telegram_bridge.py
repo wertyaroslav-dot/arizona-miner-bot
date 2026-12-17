@@ -2,7 +2,7 @@ from pathlib import Path
 import unittest
 from unittest.mock import patch
 
-from tools.telegram_bridge import handle_command, private_command
+from tools.telegram_bridge import handle_command, private_command, status_text
 
 
 class TelegramBridgeTests(unittest.TestCase):
@@ -28,3 +28,9 @@ class TelegramBridgeTests(unittest.TestCase):
         ) as send:
             self.assertEqual(handle_command(Path("."), "/pause"), "устарел")
             send.assert_not_called()
+
+    def test_status_distinguishes_recovery_and_stop(self):
+        info = {"state": "ok", "data": {"autoroute": "1", "recovering": "1"}}
+        self.assertIn("восстанавливается", status_text(info))
+        info["data"].update(stop_reason="death", stop_detail="Вы погибли")
+        self.assertIn("Причина остановки: Вы погибли", status_text(info))

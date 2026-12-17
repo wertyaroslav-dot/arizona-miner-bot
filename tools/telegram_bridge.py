@@ -97,6 +97,8 @@ def status_text(info: dict) -> str:
         mode = "остановлен"
     elif data.get("paused") == "1":
         mode = "пауза"
+    elif data.get("recovering") == "1":
+        mode = "восстанавливается после прерывания добычи"
     elif data.get("autoroute") == "1" or data.get("automine") == "1":
         mode = "работает"
     else:
@@ -107,6 +109,8 @@ def status_text(info: dict) -> str:
         f"Точек в базе: {data.get('ores_total', '—')} · видно руды: {data.get('ores_ready', '—')}",
         f"Добыто за сессию: {data.get('mined_total', '—')}",
     ]
+    if data.get("stop_detail"):
+        lines.append(f"Причина остановки: {data['stop_detail']}")
     if data.get("scan") == "error":
         lines.append("Скан шахты устарел.")
     if data.get("patrol_mode") == "forecast":
