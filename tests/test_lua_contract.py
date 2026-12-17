@@ -21,6 +21,17 @@ class LuaContractTests(unittest.TestCase):
     def test_syntax(self) -> None:
         luaparser.ast.parse(self.src)
 
+    def test_compiles_under_moonloader_luajit(self) -> None:
+        try:
+            from lupa import luajit20, luajit21
+        except ImportError:
+            self.skipTest("для проверки LuaJIT установите lupa")
+        source = (ROOT / "lua" / "az_miner.lua").read_bytes()
+        for engine in (luajit20, luajit21):
+            with self.subTest(engine=engine.__name__):
+                runtime = engine.LuaRuntime(encoding=None)
+                runtime.compile(source, name=b"az_miner.lua")
+
     def test_shared_spot_state_used_by_hud_esp_api(self) -> None:
         s = self.src
         self.assertIn("SOON_WINDOW = 180,", s)
