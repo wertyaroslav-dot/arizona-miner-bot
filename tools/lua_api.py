@@ -61,7 +61,7 @@ STATUS_KEYS = (
     "esp_smart", "esp_basic", "stats", "ore_models", "ores_total", "ores_ready", "ores_soon",
     "ores_soon_window", "ores_mined", "mined_total", "spawn_samples",
     "scan", "scan_ok_at", "scan_error",
-    "stop_reason", "stop_at",
+    "stop_reason", "stop_at", "stop_detail", "recovering", "patrol_mode", "patrol_waypoint", "patrol_spawn_eta",
     "player_x", "player_y", "player_z", "route", "walkspeed",
     "hospital_guard", "hospital_points", "in_hospital", "contract",
 )
@@ -227,6 +227,12 @@ def send_command(
         result["timeout"] = True
         result["result"] = "пустая команда"
         return result
+    status = classify_status(d)
+    advertised = status["data"].get("contract")
+    if legacy_fallback and status["state"] == "ok" and advertised in (None, "1"):
+        send_legacy_commands(d, [command])
+        result.update(legacy=True, result="скрипт использует старый ai_cmd.txt; подтверждение недоступно")
+        return result
     (d / ACK_DIR).mkdir(parents=True, exist_ok=True)  # каталог подтверждений должен существовать до отправки
     append_queue_line(d, line)
     deadline = time.monotonic() + timeout
@@ -248,15 +254,6 @@ def send_command(
                 continue
             result["timeout"] = True
             result["result"] = "нет подтверждения (тайм-аут)"
-            if legacy_fallback:
-                # старый скрипт без очереди: дублируем в ai_cmd.txt (без подтверждения)
-                try:
-                    with (d / LEGACY_CMD_FILE).open("a", encoding="utf-8", newline="\n") as fh:
-                        fh.write(command + "\n")
-                    result["legacy"] = True
-                    result["result"] = "нет подтверждения (тайм-аут); продублировано в старый ai_cmd.txt"
-                except OSError:
-                    pass
             return result
         time.sleep(poll)
     result["acked"] = True

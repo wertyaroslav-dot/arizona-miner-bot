@@ -20,22 +20,21 @@ import re
 import time
 from pathlib import Path
 
-# Встроенные шаблоны (регистр не важен). Сервер может формулировать иначе — шаблоны настраиваются.
+# Only explicit statements about the local player. The game log also carries player chat.
+_ADMIN_PREFIX = r"администратор\s+(?:(?:[\w.-]+)(?:\[\d+\])?\s+)?"
+_NOTICE_END = r"(?=[\s.!]|$)"
 DEFAULT_FREEZE_PATTERNS = (
-    r"заморож\w*",
-    r"замороз\w*",
-    r"\bфриз\w*",
-    r"заблокирован\w*\s+(?:управлени|персонаж)",
+    r"^вы\s+(?:были\s+)?заморожены\s+администратором" + _NOTICE_END,
+    r"^" + _ADMIN_PREFIX + r"заморозил\s+вас" + _NOTICE_END,
 )
 DEFAULT_SPEC_PATTERNS = (
-    r"наблюд\w*\s+за\s+вами",
-    r"следит\s+за\s+вами",
-    r"слежк\w*\s+за\s+вами",
-    r"режим\w*\s+наблюдени\w*",
-    r"взял\w*\s+вас\s+на\s+спек",
-    r"спектейт",
-    r"\bspectate\b",
+    r"^" + _ADMIN_PREFIX + r"(?:начал\s+наблюдение|наблюдает|следит)\s+за\s+вами" + _NOTICE_END,
+    r"^за\s+вами\s+наблюдает\s+администратор" + _NOTICE_END,
 )
+_LOG_PREFIX = re.compile(r"^(?:\[?\d{2}:\d{2}:\d{2}\]?\s+)?\[CHAT\]\s*")
+_SERVER_PREFIX = re.compile(r"^\[(?:сервер|администрация)\]\s*[:\-]?\s*", re.IGNORECASE)
+_COLOR_TAG = re.compile(r"\{(?:[0-9a-f]{6}|[0-9a-f]{8})\}", re.IGNORECASE)
+_RELEASE_NOTICE = re.compile(r"снят|размороз|окончен|заверш[её]н", re.IGNORECASE)
 
 
 class AdminSignalMonitor:
@@ -48,11 +47,13 @@ class AdminSignalMonitor:
         spec_patterns: list[str] | tuple[str, ...] | None = None,
     ) -> None:
         self.path = Path(path) if path else None
+        self._custom_freeze = bool(freeze_patterns)
+        self._custom_spec = bool(spec_patterns)
         self.freeze_re = [re.compile(p, re.IGNORECASE) for p in (freeze_patterns or DEFAULT_FREEZE_PATTERNS)]
         self.spec_re = [re.compile(p, re.IGNORECASE) for p in (spec_patterns or DEFAULT_SPEC_PATTERNS)]
         self._offset = 0
         self._initialized = False
-        self._carry = ""
+        self._carry = b""
         if self.path is not None:
             self._init_offset()
 
@@ -65,28 +66,29 @@ class AdminSignalMonitor:
         self._initialized = True
 
     def classify(self, text: str) -> str | None:
-        # сообщения о снятии фриза/окончании наблюдения — не повод останавливать сессию
-        if re.search(r"снят|размороз|окончен|завершён|завершен", text, re.IGNORECASE):
+        notice = _LOG_PREFIX.sub("", text.strip())
+        notice = _SERVER_PREFIX.sub("", _COLOR_TAG.sub("", notice).strip()).strip()
+        if "?" in notice or _RELEASE_NOTICE.search(notice):
             return None
-        for rx in self.freeze_re:
-            if rx.search(text):
-                return "freeze"
-        for rx in self.spec_re:
-            if rx.search(text):
-                return "spec"
+        if any(rx.search(text if self._custom_freeze else notice) for rx in self.freeze_re):
+            return "freeze"
+        if any(rx.search(text if self._custom_spec else notice) for rx in self.spec_re):
+            return "spec"
         return None
 
     def poll_bytes(self, data: bytes) -> tuple[str, str] | None:
-        """Разбирает новые байты; возвращает первую подходящую строку ('freeze'|'spec', строка)."""
-        text = self._carry + data.decode("utf-8", errors="replace")
-        lines = text.splitlines(keepends=True)
-        self._carry = ""
-        if lines and not lines[-1].endswith(("\n", "\r")):
-            self._carry = lines.pop()
+        """Разбирает полные строки UTF-8 и CP1251 из лога."""
+        raw = self._carry + data
+        lines = raw.split(b"\n")
+        self._carry = lines.pop()
         for line in lines:
-            kind = self.classify(line)
+            try:
+                decoded = line.decode("utf-8")
+            except UnicodeDecodeError:
+                decoded = line.decode("cp1251", errors="replace")
+            kind = self.classify(decoded)
             if kind:
-                return kind, line.strip()
+                return kind, decoded.strip()
         return None
 
     def poll(self) -> tuple[str, str] | None:
@@ -99,7 +101,7 @@ class AdminSignalMonitor:
         if size < self._offset:
             # файл перезаписали/усекли — читаем с начала
             self._offset = 0
-            self._carry = ""
+            self._carry = b""
         if size == self._offset:
             return None
         try:

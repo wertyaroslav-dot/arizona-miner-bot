@@ -8,8 +8,7 @@
 Отличия от первой версии:
 - ошибка чтения пула объектов НЕ считается «руды нет»: последнее достоверное состояние
   помечается устаревшим, движение/решения приостанавливаются до восстановления чтения;
-- подтверждённая добыча отличается от простого исчезновения объекта (нужен свежий скан(ы)
-  после нажатий клавиши добычи);
+- исчезновение объекта после попытки добычи учитывается отдельно от подтверждённой награды;
 - журнал решений, запись/воспроизведение сессии, отчёт сессии, лимиты, профили.
 """
 from __future__ import annotations
@@ -26,6 +25,7 @@ from ..errors import ConfigError
 from ..gta_mem import CameraState, GtaMemory, MemoryReadError, PlayerState, Vec3
 from ..input_ctl import validate_key
 from ..journal import DecisionJournal
+from ..profiles import NAV_KEYS
 from .base import Context, Task, register
 
 STATE_LABELS: dict[str, str] = {
@@ -64,7 +64,9 @@ def _load_patrol_route(path: Path) -> list[Vec3]:
             or any(isinstance(v, bool) or not isinstance(v, (int, float)) for v in item)
         ):
             raise ConfigError(f"маршрут {path}: точка [{i}] должна быть [x, y, z]")
-        points.append(Vec3(float(item[0]), float(item[1]), float(item[2])))
+        if not all(math.isfinite(value) for value in item):
+            raise ConfigError(f"маршрут {path}: точка [{i}] содержит нечисловую координату")
+        points.append(Vec3(*map(float, item)))
     return points
 
 
@@ -133,33 +135,10 @@ class MinerTask(Task):
     def __init__(self, cfg, app_cfg, input_ctl, logger) -> None:
         super().__init__(cfg, app_cfg, input_ctl, logger)
         where = "tasks.miner"
-        self.scan_interval = number_value(cfg.get("scan_interval", 0.5), f"{where}.scan_interval", minimum=0.1, maximum=5.0)
-        self.search_radius = number_value(cfg.get("search_radius", 60.0), f"{where}.search_radius", minimum=3.0, maximum=150.0)
-        self.occupied_radius = number_value(cfg.get("occupied_radius", 4.0), f"{where}.occupied_radius", minimum=0.0, maximum=20.0)
-        self.arrive_dist = number_value(cfg.get("arrive_dist", 1.7), f"{where}.arrive_dist", minimum=0.5, maximum=5.0)
-        self.route_arrive = number_value(cfg.get("route_arrive", 3.0), f"{where}.route_arrive", minimum=0.5, maximum=8.0)
-        self.look_ahead = number_value(cfg.get("look_ahead", 7.0), f"{where}.look_ahead", minimum=0.0, maximum=30.0)
-        self.max_dz = number_value(cfg.get("max_dz", 6.0), f"{where}.max_dz", minimum=0.5, maximum=30.0)
-        self.dig_key = validate_key(cfg.get("dig_key", "alt"), f"{where}.dig_key")
-        self.dig_key_hold = number_value(cfg.get("dig_key_hold", 0.1), f"{where}.dig_key_hold", minimum=0.01, maximum=2.0)
-        self.dig_retry = number_value(cfg.get("dig_retry", 1.0), f"{where}.dig_retry", minimum=0.2, maximum=10.0)
-        self.dig_timeout = number_value(cfg.get("dig_timeout", 15.0), f"{where}.dig_timeout", minimum=1.0, maximum=120.0)
-        self.post_dig_delay = number_value(cfg.get("post_dig_delay", 0.4), f"{where}.post_dig_delay", minimum=0.0, maximum=30.0)
-        self.run_key = validate_key(cfg.get("run_key", "w"), f"{where}.run_key")
-        self.steer_tolerance = number_value(cfg.get("steer_tolerance", 4.0), f"{where}.steer_tolerance", minimum=0.5, maximum=45.0)
-        self.steer_gain = number_value(cfg.get("steer_gain", 3.0), f"{where}.steer_gain", minimum=-40.0, maximum=40.0)
-        if self.steer_gain == 0:
-            raise ConfigError(f"{where}.steer_gain: не может быть 0 (укажите, например, 3.0 или -3.0)")
-        self.steer_max_step = number_value(cfg.get("steer_max_step", 220.0), f"{where}.steer_max_step", minimum=10.0, maximum=2000.0)
-        self.stuck_time = number_value(cfg.get("stuck_time", 1.8), f"{where}.stuck_time", minimum=0.3, maximum=10.0)
-        self.stuck_min_move = number_value(cfg.get("stuck_min_move", 0.6), f"{where}.stuck_min_move", minimum=0.05, maximum=5.0)
-        self.max_bounces = int(number_value(cfg.get("max_bounces", 3), f"{where}.max_bounces", minimum=1.0, maximum=20.0))
-        self.ban_time = number_value(cfg.get("ban_time", 30.0), f"{where}.ban_time", minimum=1.0, maximum=600.0)
-        self.skip_after = number_value(cfg.get("skip_after", 4.0), f"{where}.skip_after", minimum=1.0, maximum=30.0)
-        self.run_timeout = number_value(cfg.get("run_timeout", 25.0), f"{where}.run_timeout", minimum=2.0, maximum=300.0)
-        self.route_loop = bool_value(cfg.get("route_loop", True), f"{where}.route_loop")
+        self._default_navigation = self._navigation_settings(cfg)
+        for key, value in self._default_navigation.items():
+            setattr(self, key, value)
         self.stats_every = number_value(cfg.get("stats_every", 300.0), f"{where}.stats_every", minimum=0.0, maximum=86400.0)
-        self.confirm_scans = int(number_value(cfg.get("confirm_scans", 2), f"{where}.confirm_scans", minimum=1.0, maximum=10.0))
 
         raw_models = cfg.get("ore_models", [3930])
         if isinstance(raw_models, int) and not isinstance(raw_models, bool):
@@ -170,7 +149,7 @@ class MinerTask(Task):
             or any(isinstance(m, bool) or not isinstance(m, int) or m <= 0 for m in raw_models)
         ):
             raise ConfigError(f"{where}.ore_models: нужен непустой список моделей-чисел, например [3930]")
-        self.ore_models = tuple(raw_models)
+        self.ore_models = self._default_models = tuple(raw_models)
 
         window_title = app_cfg.get("window_title", "Arizona RP")
         if not isinstance(window_title, str) or not window_title.strip():
@@ -179,7 +158,7 @@ class MinerTask(Task):
         route_file = cfg.get("route_file", "")
         if not isinstance(route_file, str):
             raise ConfigError(f"{where}.route_file: ожидается путь строкой или пусто")
-        self.route_file = route_file.strip()
+        self.route_file = self._default_route_file = route_file.strip()
         self.route: list[Vec3] | None = None
         if self.route_file:
             self.route = _load_patrol_route(resolve_path(app_cfg, self.route_file))
@@ -233,6 +212,8 @@ class MinerTask(Task):
         self._route_idx = 0
         self._resync = True
         self._route_idx_since = 0.0
+        self._route_best_dist = math.inf
+        self._last_goal_distance = math.inf
         self._route_done = False
         self._route_done_logged = False
 
@@ -324,6 +305,7 @@ class MinerTask(Task):
         self._steer.reset()
         self._bounces = 0
         self._stuck_pos = player.pos
+        self._last_goal_distance = math.inf
         self._next_stuck_check = now + self.stuck_time
 
     def _ensure_memory(self, now: float) -> bool:
@@ -612,7 +594,7 @@ class MinerTask(Task):
             self._start_digging(ctx, d3, now)
             return
         bearing = math.degrees(math.atan2(target.pos.y - player.pos.y, target.pos.x - player.pos.x)) % 360.0
-        self._steer_and_run(ctx, player, cam.yaw, bearing, now)
+        self._steer_and_run(ctx, player, cam.yaw, bearing, now, d3)
         if self._target is not None and now - target.started > self.run_timeout:
             self.log.warning("не дошёл до руды за %.0f с — пропускаю её на %.0f с", self.run_timeout, self.ban_time)
             if self._session is not None:
@@ -647,7 +629,7 @@ class MinerTask(Task):
             return
         elapsed = now - self._dig_started
         if self._missing_scans >= self.confirm_scans:
-            self._finish_digging(now, f"руда добыта за {elapsed:.1f} с (подтверждено: {self._dig_presses} нажатий {self.dig_key}, руда исчезла)")
+            self._finish_digging(now, f"руда исчезла после {self._dig_presses} нажатий {self.dig_key} за {elapsed:.1f} с")
             return
         if elapsed >= self.dig_timeout:
             self.log.warning("руда не исчезла за %.0f с — бросаю, бан на 5 с", self.dig_timeout)
@@ -668,16 +650,17 @@ class MinerTask(Task):
         self.cycles += 1
         self.log.info("%s; всего циклов: %d", reason, self.cycles)
         if self._target is not None:
-            self._j_event("mined", "подтверждённая добыча", self._target.pos, detail=reason)
+            self._j_event("mined", "руда исчезла без подтверждения награды", self._target.pos, detail=reason)
         if self._session is not None:
-            self._session.add_confirmed(None)
+            self._session.unverified_mined += 1
+            self._session.reset_failures()
         self._target = None
         self._missing_scans = 0
         self._state = "moving"
         self._resync = True
         self._next_pick_at = now + self.post_dig_delay
         self._steer.reset()
-        self._j_target(None, "руда добыта — выбираю следующую")
+        self._j_target(None, "руда исчезла — выбираю следующую")
 
     def _advance_route(self, now: float) -> bool:
         route = self.route
@@ -689,6 +672,7 @@ class MinerTask(Task):
                 return False
             nxt = 0
         self._route_idx = nxt
+        self._route_best_dist = math.inf
         self._route_idx_since = now
         return True
 
@@ -697,7 +681,9 @@ class MinerTask(Task):
         assert route is not None
         n = len(route)
         if self._resync:
-            self._route_idx = min(range(n), key=lambda i: route[i].dist2d(player.pos))
+            same_level = [i for i, point in enumerate(route) if abs(point.z - player.pos.z) < 4.0]
+            self._route_idx = min(same_level or range(n), key=lambda i: route[i].dist(player.pos))
+            self._route_best_dist = math.inf
             self._resync = False
             self._route_idx_since = now
             self._reset_nav(player, now)
@@ -715,6 +701,12 @@ class MinerTask(Task):
                 guard += 1
             else:
                 break
+        route_distance = route[self._route_idx].dist(player.pos)
+        if route_distance + self.stuck_min_move < self._route_best_dist:
+            self._route_best_dist = route_distance
+            self._route_idx_since = now
+        if not self._running:
+            self._route_idx_since = now
         if now - self._route_idx_since > self.skip_after:
             if not self._advance_route(now):
                 self._release()
@@ -731,6 +723,10 @@ class MinerTask(Task):
                     break
                 ni = 0
             nw = route[ni]
+            dx, dy = tw.x - player.pos.x, tw.y - player.pos.y
+            next_dx, next_dy = nw.x - tw.x, nw.y - tw.y
+            if dx * next_dx + dy * next_dy < 0 or tw.dist(nw) > 12.0:
+                break
             total += tw.dist2d(nw)
             ti, tw = ni, nw
             steps += 1
@@ -760,12 +756,16 @@ class MinerTask(Task):
                 if not self._advance_route(now):
                     break
 
-    def _steer_and_run(self, ctx: Context, player: PlayerState, cam_yaw: float, bearing: float, now: float) -> None:
+    def _steer_and_run(
+        self, ctx: Context, player: PlayerState, cam_yaw: float, bearing: float, now: float,
+        goal_distance: float | None = None,
+    ) -> None:
         err = _wrap180(bearing - cam_yaw)
         dx = self._steer.update(err)
         if dx != 0:
             ctx.input.mouse_rel(dx, 0.0)
-        if abs(err) <= max(self.steer_tolerance * 2.5, 12.0):
+        turn_limit = max(self.steer_tolerance * 2.5, 12.0)
+        if abs(err) <= turn_limit + (5.0 if self._running else 0.0):
             if not self._running:
                 ctx.input.key_down(self.run_key)
                 self._running = True
@@ -773,9 +773,14 @@ class MinerTask(Task):
             ctx.input.key_up(self.run_key)
             self._running = False
 
+        if not self._running:
+            self._stuck_pos = player.pos
+            self._last_goal_distance = goal_distance if goal_distance is not None else math.inf
+            self._next_stuck_check = now + self.stuck_time
         if now >= self._next_stuck_check:
-            moved = player.pos.dist2d(self._stuck_pos) if self._stuck_pos is not None else 999.0
-            if moved < self.stuck_min_move:
+            moved = player.pos.dist2d(self._stuck_pos) if self._stuck_pos is not None else math.inf
+            progress = self._last_goal_distance - goal_distance if goal_distance is not None else moved
+            if progress < self.stuck_min_move:
                 self._bounces += 1
                 self.log.info(
                     "застрял (сдвиг %.1f м) — прыжок и шаг в сторону (%d/%d)",
@@ -788,6 +793,7 @@ class MinerTask(Task):
             else:
                 self._bounces = 0
             self._stuck_pos = player.pos
+            self._last_goal_distance = goal_distance if goal_distance is not None else math.inf
             self._next_stuck_check = now + self.stuck_time
 
     # ---------- пауза/возврат фокуса: отпустить клавиши и заново определить движение ----------
@@ -822,42 +828,65 @@ class MinerTask(Task):
         self._sync_journal_state(now)
 
     # ---------- профили ----------
+    @staticmethod
+    def _navigation_settings(cfg: dict) -> dict:
+        where = "tasks.miner"
+        values = {}
+        values["scan_interval"] = number_value(cfg.get("scan_interval", 0.5), f"{where}.scan_interval", minimum=0.1, maximum=5.0)
+        values["search_radius"] = number_value(cfg.get("search_radius", 60.0), f"{where}.search_radius", minimum=3.0, maximum=150.0)
+        values["occupied_radius"] = number_value(cfg.get("occupied_radius", 4.0), f"{where}.occupied_radius", minimum=0.0, maximum=20.0)
+        values["arrive_dist"] = number_value(cfg.get("arrive_dist", 1.7), f"{where}.arrive_dist", minimum=0.5, maximum=5.0)
+        values["route_arrive"] = number_value(cfg.get("route_arrive", 3.0), f"{where}.route_arrive", minimum=0.5, maximum=8.0)
+        values["look_ahead"] = number_value(cfg.get("look_ahead", 7.0), f"{where}.look_ahead", minimum=0.0, maximum=30.0)
+        values["max_dz"] = number_value(cfg.get("max_dz", 6.0), f"{where}.max_dz", minimum=0.5, maximum=30.0)
+        values["dig_key"] = validate_key(cfg.get("dig_key", "alt"), f"{where}.dig_key")
+        values["dig_key_hold"] = number_value(cfg.get("dig_key_hold", 0.1), f"{where}.dig_key_hold", minimum=0.01, maximum=2.0)
+        values["dig_retry"] = number_value(cfg.get("dig_retry", 1.0), f"{where}.dig_retry", minimum=0.2, maximum=10.0)
+        values["dig_timeout"] = number_value(cfg.get("dig_timeout", 15.0), f"{where}.dig_timeout", minimum=1.0, maximum=120.0)
+        values["post_dig_delay"] = number_value(cfg.get("post_dig_delay", 0.4), f"{where}.post_dig_delay", minimum=0.0, maximum=30.0)
+        values["run_key"] = validate_key(cfg.get("run_key", "w"), f"{where}.run_key")
+        values["steer_tolerance"] = number_value(cfg.get("steer_tolerance", 4.0), f"{where}.steer_tolerance", minimum=0.5, maximum=45.0)
+        values["steer_gain"] = number_value(cfg.get("steer_gain", 3.0), f"{where}.steer_gain", minimum=-40.0, maximum=40.0)
+        if values["steer_gain"] == 0:
+            raise ConfigError(f"{where}.steer_gain: не может быть 0 (укажите, например, 3.0 или -3.0)")
+        values["steer_max_step"] = number_value(cfg.get("steer_max_step", 220.0), f"{where}.steer_max_step", minimum=10.0, maximum=2000.0)
+        values["stuck_time"] = number_value(cfg.get("stuck_time", 1.8), f"{where}.stuck_time", minimum=0.3, maximum=10.0)
+        values["stuck_min_move"] = number_value(cfg.get("stuck_min_move", 0.6), f"{where}.stuck_min_move", minimum=0.05, maximum=5.0)
+        values["max_bounces"] = int(number_value(cfg.get("max_bounces", 3), f"{where}.max_bounces", minimum=1.0, maximum=20.0))
+        values["ban_time"] = number_value(cfg.get("ban_time", 30.0), f"{where}.ban_time", minimum=1.0, maximum=600.0)
+        values["skip_after"] = number_value(cfg.get("skip_after", 4.0), f"{where}.skip_after", minimum=1.0, maximum=30.0)
+        values["run_timeout"] = number_value(cfg.get("run_timeout", 25.0), f"{where}.run_timeout", minimum=2.0, maximum=300.0)
+        values["route_loop"] = bool_value(cfg.get("route_loop", True), f"{where}.route_loop")
+        values["confirm_scans"] = int(number_value(cfg.get("confirm_scans", 2), f"{where}.confirm_scans", minimum=1.0, maximum=10.0))
+        return values
+
     def apply_profile(self, profile: dict[str, Any]) -> None:
-        """Применяет именованный профиль шахты (область поиска, навигация, маршрут)."""
-        nav = profile.get("navigation") or {}
-        for key, value in nav.items():
-            if not hasattr(self, key):
-                continue
-            cur = getattr(self, key)
-            if isinstance(cur, bool):
-                if not isinstance(value, bool):
-                    raise ConfigError(f"профиль: {key} должен быть true/false")
-                setattr(self, key, value)
-            elif isinstance(cur, int) and not isinstance(cur, bool):
-                setattr(self, key, int(value))
-            elif isinstance(cur, float):
-                setattr(self, key, float(value))
-        area = profile.get("search_area")
-        if isinstance(area, dict):
-            center = area.get("center")
-            radius = area.get("radius")
-            self.search_area_center = (float(center[0]), float(center[1])) if center else None
-            self.search_area_radius = float(radius) if radius else None
-        else:
-            self.search_area_center = None
-            self.search_area_radius = None
-        models = profile.get("ore_models")
-        if isinstance(models, (list, tuple)) and models:
-            self.ore_models = tuple(int(m) for m in models)
-        route_file = profile.get("route_file")
-        if isinstance(route_file, str):
-            self.route_file = route_file.strip()
-            self.route = _load_patrol_route(resolve_path(self.app, self.route_file)) if self.route_file else None
-            self._route_done = False
-            self._route_done_logged = False
-            self._resync = True
+        raw = dict(self._default_navigation)
+        raw.update({key: value for key, value in (profile.get("navigation") or {}).items() if key in NAV_KEYS})
+        settings = self._navigation_settings(raw)
+        area = profile.get("search_area") or {}
+        center, radius = area.get("center"), area.get("radius")
+        area_center = tuple(number_value(value, "профиль.search_area.center") for value in center) if center else None
+        area_radius = number_value(radius, "профиль.search_area.radius", minimum=0.001) if radius is not None else None
+        models = tuple(profile.get("ore_models") or self._default_models)
+        route_file = profile.get("route_file", self._default_route_file).strip()
+        route = _load_patrol_route(resolve_path(self.app, route_file)) if route_file else None
+
+        self._release()
+        for key, value in settings.items():
+            setattr(self, key, value)
+        self.search_area_center = area_center
+        self.search_area_radius = area_radius
+        self.ore_models = models
+        self.route_file, self.route = route_file, route
+        self._route_done = self._route_done_logged = False
+        self._resync = True
+        self._target = None
+        self._missing_scans = 0
+        self._state = "moving"
         self._steer = SteerController(self.steer_gain, self.steer_tolerance, self.steer_max_step)
         self._next_scan = 0.0
+        self._record_cfg.update(settings, ore_models=list(models), route_file=route_file)
 
     # ---------- жизненный цикл ----------
     def activate(self, now: float) -> None:

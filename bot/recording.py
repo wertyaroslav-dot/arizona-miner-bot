@@ -57,6 +57,8 @@ def load_recording(path: Path) -> tuple[dict[str, Any], list[dict[str, Any]]]:
             rec = json.loads(line)
         except json.JSONDecodeError as exc:
             raise ValueError(f"{path}:{i}: некорректный JSON: {exc}") from exc
+        if not isinstance(rec, dict):
+            raise ValueError(f"{path}:{i}: ожидается объект JSON")
         if rec.get("kind") == "header":
             header = rec
         elif rec.get("kind") == "tick":
@@ -214,7 +216,13 @@ def replay_file(path: Path, config_dir: Path | None = None, logger: logging.Logg
                 f"шаг {i} (t={ctx.now:.2f}с, игрок {pos_txt}): состояние → «{STATE_LABELS.get(new_state, new_state)}», цель → {target_txt}"
             )
             prev_state, prev_target = new_state, new_target
-        _ = rec_target
+        if "target" in step:
+            expected = _vec(rec_target)
+            actual = _vec(new_target)
+            if (expected is None) != (actual is None) or (
+                expected is not None and actual is not None and expected.dist(actual) > 0.01
+            ):
+                report.mismatches.append(f"шаг {i}: цель в записи {rec_target}, при воспроизведении {new_target}")
     # события журнала (причины смены цели/остановок) с привязкой к шагам по времени
     for ev in journal.to_jsonl():
         report.events.append(ev)

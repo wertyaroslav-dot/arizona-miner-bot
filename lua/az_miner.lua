@@ -86,6 +86,7 @@ local cfgDefault = {
     adv = {
         esp_smart = false,
         autoroute = false,
+        forecast_patrol = true,
         turn_rate = 140,
         autohop = false,
         noafk = false,
@@ -157,7 +158,12 @@ local oreLib = {
         return 'empty', 0
     end,
     scan = { ok = true, error = nil, lastOkAt = 0 },
+    forecastToggle = imgui.ImBool(tobool(cfg.adv.forecast_patrol)),
     stop = { reason = nil, at = 0, detail = nil },
+    recovery = { untilAt = 0, active = false },
+    lastDigAttempt = -math.huge,
+    patrol = { mode = 'idle' },
+    summary = { ready = 0, soon = 0, mined = 0 },
 }
 -- Батчевый лог: строки копятся в памяти и пишутся одним разом (раньше был open/append/close
 -- на каждое сообщение чата — при спаме Arizona это давало микро-фризы в главном потоке игры).
@@ -261,7 +267,19 @@ do
         end
         return false
     end
-    function H.disable(reason)
+    function oreLib.releaseInput()
+        pcall(function()
+            setGameKeyState(1, 0); setGameKeyState(16, 0); setGameKeyState(2, 0); setGameKeyState(21, 0)
+            setVirtualKeyDown(18, false)
+            setVirtualKeyDown(0x20, false)
+            setVirtualKeyDown(0x53, false)
+            setVirtualKeyDown(0x57, false)
+        end)
+    end
+    function H.disable(code, reason)
+        if oreLib.stop.reason then return end
+        oreLib.stop = {reason = code, at = ostime(), detail = reason}
+        oreLib.releaseInput()
         ui.autoroute.v = false; ui.automine.v = false
         cfg.adv.autoroute = false; cfg.main.automine = false
         ui.bot_paused = false
@@ -296,8 +314,8 @@ local TABS = {
     u8'Маршруты',
     u8'Авто-ответ'
 }
-local NEON1    = imgui.ImVec4(0.05, 0.85, 1.00, 1.00)  -- cyan accent
-local NEON2    = imgui.ImVec4(0.61, 0.35, 1.00, 1.00)  -- purple accent
+local NEON1    = imgui.ImVec4(0.47, 0.83, 1.00, 1.00)  -- cyan accent
+local NEON2    = imgui.ImVec4(0.67, 0.78, 0.97, 1.00)  -- purple accent
 local NEON3    = imgui.ImVec4(0.00, 1.00, 0.72, 1.00)  -- emerald
 local COL_ON   = imgui.ImVec4(0.00, 0.72, 0.92, 1.00)
 local COL_ONH  = imgui.ImVec4(0.05, 0.85, 1.00, 1.00)
@@ -305,7 +323,7 @@ local COL_OFF  = imgui.ImVec4(0.12, 0.14, 0.19, 1.00)
 local COL_OFFH = imgui.ImVec4(0.18, 0.21, 0.28, 1.00)
 local COL_OK   = imgui.ImVec4(0.20, 1.00, 0.55, 1.00)
 local COL_WARN = imgui.ImVec4(1.00, 0.65, 0.00, 1.00)
-local COL_DIM  = imgui.ImVec4(0.35, 0.40, 0.50, 1.00)
+local COL_DIM  = imgui.ImVec4(0.63, 0.69, 0.76, 1.00)
 local themeApplied = false
 local function applyTheme()
     local s = imgui.GetStyle()
@@ -332,7 +350,7 @@ local function applyTheme()
     end
     C('Text',                0.92, 0.96, 0.99, 1.00)
     C('TextDisabled',        0.40, 0.48, 0.56, 1.00)
-    C('WindowBg',            0.028,0.035,0.055,0.98)
+    C('WindowBg',            0.045,0.065,0.090,0.98)
     C('ChildBg',             0.045,0.055,0.080,0.60)
     C('PopupBg',             0.040,0.050,0.075,0.98)
     C('Border',              0.05, 0.85, 1.00, 0.18)
@@ -341,7 +359,7 @@ local function applyTheme()
     C('FrameBgHovered',      0.10, 0.18, 0.26, 1.00)
     C('FrameBgActive',       0.05, 0.85, 1.00, 0.25)
     C('TitleBg',             0.025,0.030,0.050,1.00)
-    C('TitleBgActive',       0.035,0.25, 0.38, 1.00)
+    C('TitleBgActive',       0.09, 0.16, 0.23, 1.00)
     C('TitleBgCollapsed',    0.025,0.030,0.050,0.75)
     C('Button',              0.08, 0.12, 0.18, 1.00)
     C('ButtonHovered',       0.05, 0.55, 0.85, 0.45)
@@ -395,17 +413,18 @@ local function drawTabs()
     local tabCount = #TABS
     local padding = 4
     local availW = windowW - 32
-    local tabW = floor((availW - padding * (tabCount - 1)) / tabCount)
+    local columns = math.min(tabCount, 4)
+    local tabW = floor((availW - padding * (columns - 1)) / columns)
     if tabW < 45 then tabW = 45 end
     imgui.PushStyleVar(imgui.StyleVar.FrameRounding, 8)
     imgui.PushStyleVar(imgui.StyleVar.ItemSpacing, imgui.ImVec2(padding, 8))
     for i = 1, tabCount do
-        if i > 1 then imgui.SameLine() end
+        if i > 1 and (i - 1) % columns ~= 0 then imgui.SameLine() end
         local sel = (activeTab == i)
         if sel then
-            imgui.PushStyleColor(imgui.Col.Button,        imgui.ImVec4(0.50, 0.28, 0.90, 1.00))
-            imgui.PushStyleColor(imgui.Col.ButtonHovered, imgui.ImVec4(0.55, 0.32, 0.95, 1.00))
-            imgui.PushStyleColor(imgui.Col.ButtonActive,  imgui.ImVec4(0.61, 0.35, 1.00, 1.00))
+            imgui.PushStyleColor(imgui.Col.Button,        imgui.ImVec4(0.14, 0.34, 0.52, 1.00))
+            imgui.PushStyleColor(imgui.Col.ButtonHovered, imgui.ImVec4(0.18, 0.40, 0.60, 1.00))
+            imgui.PushStyleColor(imgui.Col.ButtonActive,  imgui.ImVec4(0.20, 0.45, 0.67, 1.00))
             imgui.PushStyleColor(imgui.Col.Text,          imgui.ImVec4(1.00, 1.00, 1.00, 1.00))
         else
             imgui.PushStyleColor(imgui.Col.Button,        imgui.ImVec4(0.06, 0.08, 0.12, 1.00))
@@ -448,41 +467,6 @@ local WAIT_AT_ORE    = 10.0 -- max seconds to wait for ore to be mined
 local recording  = false
 local recRoute   = {}
 local MINE_ROUTE = {
-    {x=511.842,y=819.245,z=-23.934},
-    {x=512.528,y=816.703,z=-23.729},
-    {x=513.280,y=814.644,z=-23.694},
-    {x=513.108,y=812.810,z=-23.310},
-    {x=511.397,y=810.352,z=-22.447},
-    {x=509.504,y=808.186,z=-22.445},
-    {x=506.328,y=807.716,z=-21.617},
-    {x=503.683,y=806.976,z=-21.945},
-    {x=502.535,y=803.903,z=-21.265},
-    {x=501.513,y=800.965,z=-21.950},
-    {x=501.269,y=798.733,z=-21.956},
-    {x=501.354,y=796.131,z=-21.961},
-    {x=502.643,y=793.946,z=-21.989},
-    {x=504.611,y=793.265,z=-22.001},
-    {x=507.263,y=793.302,z=-21.997},
-    {x=509.403,y=793.157,z=-22.005},
-    {x=510.659,y=794.793,z=-21.965},
-    {x=511.067,y=796.819,z=-21.945},
-    {x=513.766,y=798.842,z=-22.048},
-    {x=516.269,y=800.510,z=-22.477},
-    {x=516.151,y=802.985,z=-22.693},
-    {x=513.760,y=804.334,z=-22.555},
-    {x=510.782,y=803.955,z=-22.193},
-    {x=508.220,y=802.376,z=-21.945},
-    {x=507.851,y=799.473,z=-21.945},
-    {x=509.841,y=797.529,z=-21.945},
-    {x=512.811,y=796.937,z=-21.937},
-    {x=515.798,y=796.565,z=-21.849},
-    {x=518.694,y=795.687,z=-21.728},
-    {x=521.456,y=794.602,z=-21.410},
-    {x=523.917,y=793.113,z=-21.124},
-    {x=525.717,y=790.731,z=-21.063},
-    {x=527.486,y=788.300,z=-20.957},
-    {x=529.369,y=786.043,z=-20.733},
-    {x=532.027,y=785.168,z=-20.426},
     {x=533.171,y=787.826,z=-20.385},
     {x=533.043,y=790.369,z=-20.476},
     {x=535.751,y=789.429,z=-20.161},
@@ -850,18 +834,64 @@ local MINE_ROUTE = {
     {x=538.657,y=783.783,z=-19.684},
     {x=536.281,y=784.927,z=-19.969},
     {x=534.195,y=786.026,z=-20.223},
-    {x=531.708,y=787.323,z=-20.525},
-    {x=529.031,y=788.653,z=-20.829},
-    {x=526.725,y=789.807,z=-21.019},
-    {x=525.305,y=791.587,z=-21.069},
-    {x=523.367,y=792.595,z=-21.175},
-    {x=521.742,y=793.999,z=-21.267},
-    {x=520.923,y=794.904,z=-21.492},
 }
 -- ----- Named multi-route storage -----
 local recName = ''
 local minetex = false
 local lastMineKey, lastMineT = nil, 0
+local lastRewardKey, lastRewardT = nil, 0
+
+function oreLib.playerUnsteady()
+    return isCharPlayingAnim(PLAYER_PED, 'FALL_fall')
+        or isCharPlayingAnim(PLAYER_PED, 'FALL_collapse')
+        or isCharPlayingAnim(PLAYER_PED, 'KO_shot_front')
+        or isCharPlayingAnim(PLAYER_PED, 'KO_skid_front')
+        or isCharPlayingAnim(PLAYER_PED, 'KO_skid_back')
+end
+
+-- Sample the centre and both sides of the player's path. A hit far ahead
+-- is insufficient: there can be a gap between the player and that point.
+function oreLib.groundCorridor(x, y, z, dx, dy, distance)
+    if distance <= 0 or dx * dx + dy * dy < 0.001 then return false end
+    local samples = math.max(1, math.ceil(distance / 0.65))
+    for step = 1, samples do
+        local ahead = distance * step / samples
+        local cx, cy = x + dx * ahead, y + dy * ahead
+        for offset = -1, 1 do
+            local sx, sy = cx - dy * offset * 0.33, cy + dx * offset * 0.33
+            local ok, hit = pcall(processLineOfSight, sx, sy, z + 0.6, sx, sy, z - 1.8,
+                true, false, false, true, false, false, false, false)
+            if not ok or not hit then return false end
+        end
+    end
+    return true
+end
+
+function oreLib.cameraStepSafe(key, distance)
+    local x, y, z = getCharCoordinates(PLAYER_PED)
+    local cx, cy = getActiveCameraCoordinates()
+    local tx, ty = getActiveCameraPointAt()
+    local dx, dy = tx - cx, ty - cy
+    local length = sqrt(dx * dx + dy * dy)
+    if length < 0.01 then return false end
+    dx, dy = dx / length, dy / length
+    if key == 's' then dx, dy = -dx, -dy
+    elseif key == 'a' then dx, dy = -dy, dx
+    elseif key == 'd' then dx, dy = dy, -dx end
+    return oreLib.groundCorridor(x, y, z, dx, dy, distance)
+end
+
+function oreLib.noteEdge(x, y, z, context)
+    local now = osclock()
+    if oreLib.lastEdgeAt and now - oreLib.lastEdgeAt < 3 then return end
+    oreLib.lastEdgeAt = now
+    oreLib.log(sfmt('[EDGE] направление вне безопасной поверхности (%s) X=%.2f Y=%.2f Z=%.2f',
+        context, x, y, z))
+end
+
+local function freshOreScan()
+    return oreLib.scan.ok and oreLib.scan.lastOkAt > 0 and osclock() - oreLib.scan.lastOkAt < 2.0
+end
 local function isOreOccupied(x, y, z, charsList)
     local ok, occ = pcall(function()
         local chars = charsList or getAllChars()
@@ -953,6 +983,7 @@ local function oreInsert(k, rec)
     oreDB[k] = rec
     gridAdd(k, rec.x, rec.y)
     oreCount = oreCount + 1
+    dbSavePending = true
     return true
 end
 local function oreKey(x, y, z)
@@ -994,6 +1025,40 @@ local function forEachOreNear(px, py, radiusCells, fn)
         end
     end
 end
+-- Plan a visit using distance along the recorded loop. Only track points
+-- with a reliable mining timestamp that are close to a route waypoint.
+function oreLib.planPatrol(route, startIndex, entryDistance, now, spawnTime, blockedUntil)
+    local best
+    for _, direction in ipairs({1, -1}) do
+        local index, distance = startIndex, entryDistance
+        for _ = 1, #route do
+            if distance > 140 then break end
+            local wp = route[index]
+            forEachOreNear(wp.x, wp.y, 1, function(key, ore)
+                if (blockedUntil[key] or 0) > now or math.abs(ore.z - wp.z) > 2.5 then return end
+                local gap = getDist(wp.x, wp.y, wp.z, ore.x, ore.y, ore.z)
+                if gap > 7 then return end
+                local state, eta = oreLib.spotState(ore, now, spawnTime)
+                if state ~= 'mined' and state ~= 'expired' then return end
+                local travel = (distance + gap) / 4
+                local waitTime = eta - travel
+                if eta < -35 or waitTime > 8 then return end
+                local score = math.max(eta, travel) + math.max(0, -eta) * 0.25 + gap * 0.4
+                if not best or score < best.score or (score == best.score and key < best.key) then
+                    best = {key = key, index = index, direction = direction, at = now + eta, score = score}
+                end
+            end)
+            local nextIndex = (index - 1 + direction) % #route + 1
+            local wpNext = route[nextIndex]
+            local segment = getDist(wp.x, wp.y, wp.z, wpNext.x, wpNext.y, wpNext.z)
+            if segment > 12 or math.abs(wpNext.z - wp.z) > 2.5 then break end
+            distance = distance + segment
+            index = nextIndex
+        end
+    end
+    return best
+end
+
 local function dbLoad()
     local f = io.open(DB_FILE, 'r')
     if not f then return end
@@ -1011,13 +1076,29 @@ local function dbLoad()
     end
     f:close()
 end
+pcall(function()
+    ffi.cdef[[ int MoveFileExA(const char* lpExistingFileName, const char* lpNewFileName, unsigned long dwFlags); ]]
+end)
+function oreLib.atomicWrite(path, content)
+    local tmp = path .. '.tmp'
+    local f = io.open(tmp, 'w')
+    if not f then return false end
+    local written = f:write(content)
+    local closed = f:close()
+    if not written or not closed then os.remove(tmp); return false end
+    local ok, result = pcall(function() return ffi.C.MoveFileExA(tmp, path, 9) end)
+    local moved = ok and result ~= 0
+    if not moved then moved = os.rename(tmp, path) and true or false end
+    if not moved then os.remove(tmp) end
+    return moved
+end
 local function dbSave()
-    local f = io.open(DB_FILE, 'w')
-    if not f then return end
-    for k, d in pairs(oreDB) do
-        f:write(sfmt('%.3f|%.3f|%.3f|%d|%d|%d|%d|%d\n', d.x, d.y, d.z, d.ls or 0, d.ct or 0, d.type or 0, d.locked and 1 or 0, d.timer and 1 or 0))
+    local lines = {}
+    for _, d in pairs(oreDB) do
+        lines[#lines + 1] = sfmt('%.3f|%.3f|%.3f|%d|%d|%d|%d|%d\n',
+            d.x, d.y, d.z, d.ls or 0, d.ct or 0, d.type or 0, d.locked and 1 or 0, d.timer and 1 or 0)
     end
-    f:close()
+    return oreLib.atomicWrite(DB_FILE, table.concat(lines))
 end
 local function dbSaveDebounced()
     dbSavePending = true
@@ -1145,37 +1226,50 @@ function imgui.OnDrawFrame()
     imgui.ShowCursor = true
     imgui.SetNextWindowSize(imgui.ImVec2(680, 560), imgui.Cond.FirstUseEver)
     imgui.SetNextWindowPos(imgui.ImVec2(200, 200), imgui.Cond.FirstUseEver)
-    imgui.Begin(u8'Ultimate Miner##mainwnd', ui.window, imgui.WindowFlags.NoCollapse)
-    -- ===== Premium Header =====
-    local ww = imgui.GetWindowWidth()
-    imgui.SetCursorPosX(16)
-    imgui.PushStyleColor(imgui.Col.Text, NEON1)
-    imgui.Text(u8'ULTIMATE MINER')
-    imgui.PopStyleColor()
+    if imgui.Begin('Arizona Miner##mainwnd', ui.window, imgui.WindowFlags.NoCollapse) == false then
+        imgui.End()
+        return
+    end
+    local running = ui.autoroute.v or ui.automine.v
+    local status = not running and u8'Остановлен' or (ui.bot_paused and u8'Пауза' or u8'Работает')
+    imgui.TextColored(running and not ui.bot_paused and COL_OK or COL_WARN, status)
+    if running then
+        imgui.SameLine()
+        if imgui.Button(ui.bot_paused and u8'Продолжить##session' or u8'Пауза##session') then
+            ui.bot_paused = not ui.bot_paused
+        end
+    end
+    local patrol = oreLib.patrol
+    local stats = oreLib.summary
+    if not running and oreLib.stop.detail and oreLib.stop.detail ~= '' then
+        imgui.TextWrapped(sfmt(u8'Причина остановки: %s', u8(oreLib.stop.detail)))
+    elseif running and oreLib.recovery.active then
+        imgui.TextColored(COL_WARN, u8'Повторный подход к руде')
+    elseif running and osclock() < oreLib.recovery.untilAt then
+        imgui.TextColored(COL_WARN, u8'Жду, пока персонаж встанет')
+    end
+    local routeName = cfg.routes.active ~= '' and u8(cfg.routes.active) or u8'Встроенный'
+    imgui.TextWrapped(sfmt(u8'Маршрут: %s', routeName))
+    imgui.TextColored(NEON1, sfmt(u8'Точек в базе: %d', oreCount))
     imgui.SameLine()
-    imgui.TextColored(imgui.ImVec4(0.35, 0.40, 0.50, 1.00), 'v2.1')
+    imgui.TextColored(COL_OK, sfmt(u8'Видно: %d', stats.ready))
     imgui.SameLine()
-    imgui.SetCursorPosX(ww - 180)
-    imgui.TextColored(NEON2, sfmt(u8'Точек в базе: %d', oreCount))
-    -- Gradient separator
-    imgui.Spacing()
-    imgui.PushStyleColor(imgui.Col.Separator, imgui.ImVec4(0.05, 0.85, 1.00, 0.40))
+    imgui.TextColored(NEON2, sfmt(u8'Скоро: %d', stats.soon))
+    if not oreLib.scan.ok then
+        imgui.TextColored(COL_WARN, u8'Скан шахты устарел')
+    elseif running and not ui.bot_paused and patrol.mode == 'forecast' then
+        imgui.TextColored(NEON1, sfmt(u8'Прогноз: точка маршрута №%d · спавн через %d с',
+            patrol.index, math.max(0, patrol.at - ostime())))
+    end
     imgui.Separator()
-    imgui.PopStyleColor()
-    imgui.Spacing()
-    -- Tab bar
     drawTabs()
-    imgui.Spacing()
-    imgui.PushStyleColor(imgui.Col.Separator, imgui.ImVec4(0.61, 0.35, 1.00, 0.30))
-    imgui.Separator()
-    imgui.PopStyleColor()
     imgui.Spacing()
     -- ===== Tab Content =====
     if activeTab == 1 then
         -- ===== Основное =====
         if uiToggle(u8'Бег CJ', ui.cjrun)                    then cfg.main.cjrun     = ui.cjrun.v;     saveCfg() end
         if uiToggle(u8'Бесконечный бег', ui.infrun)          then cfg.main.infrun    = ui.infrun.v;    saveCfg() end
-        if uiToggle(u8'Анти-падение', ui.antifail)           then cfg.main.antifail  = ui.antifail.v;  saveCfg() end
+        if uiToggle(u8'Прерывать анимацию падения', ui.antifail)           then cfg.main.antifail  = ui.antifail.v;  saveCfg() end
         if uiToggle(u8'Авто-выкапывание (ALT)', ui.automine) then cfg.main.automine  = ui.automine.v;  saveCfg() end
         if uiToggle(u8'Фаст Волк (свой бег)', ui.fastwalk)   then cfg.main.fastwalk  = ui.fastwalk.v;  saveCfg() end
         if ui.fastwalk.v then
@@ -1211,7 +1305,11 @@ function imgui.OnDrawFrame()
     elseif activeTab == 3 then
         -- ===== Авто =====
         if uiToggle(u8'Авто-маршрут', ui.autoroute) then cfg.adv.autoroute = ui.autoroute.v; saveCfg() end
-        imgui.TextWrapped(u8'Сам бегает к готовой руде (или встаёт под ту, что вот-вот появится). Копание оставь на Авто-выкапывание.')
+        local forecast = oreLib.forecastToggle
+        if uiToggle(u8'Патруль по таймерам руды', forecast) then
+            cfg.adv.forecast_patrol = forecast.v; saveCfg()
+        end
+        imgui.TextWrapped(u8'Готовая руда в приоритете. Пока её нет, бот выбирает направление по таймерам известных точек вдоль маршрута.')
         imgui.Spacing()
         imgui.Separator()
         imgui.Spacing()
@@ -1510,10 +1608,7 @@ oreLib.adminStop = function(code, text)
     oreLib.stop.reason = code
     oreLib.stop.at = os.time()
     oreLib.stop.detail = tostring(text or '')
-    pcall(function()
-        setGameKeyState(1, 0); setGameKeyState(16, 0); setGameKeyState(2, 0); setGameKeyState(21, 0)
-        setVirtualKeyDown(18, false)
-    end)
+    oreLib.releaseInput()
     ui.autoroute.v = false; ui.automine.v = false
     cfg.adv.autoroute = false; cfg.main.automine = false
     ui.bot_paused = false
@@ -1540,7 +1635,14 @@ function main()
         local on = not (ui.autoroute.v and ui.automine.v)
         ui.autoroute.v = on; ui.automine.v = on
         cfg.adv.autoroute = on; cfg.main.automine = on; saveCfg()
-        if on then ui.bot_paused = false end
+        oreLib.recovery.untilAt = 0
+        if on then
+            oreLib.lastDigAttempt = -math.huge
+            ui.bot_paused = false
+            oreLib.stop.reason = nil; oreLib.stop.at = 0; oreLib.stop.detail = nil
+        else
+            oreLib.releaseInput()
+        end
         if on then
             sampAddChatMessage(u8:decode(u8'{00FF00}[Miner] Шахта ВКЛ: бег по кругу + авто-ALT. /bot - пауза, /miner - меню.'), -1)
         else
@@ -1561,6 +1663,9 @@ function main()
             ui.bot_paused and u8'ДА' or u8'НЕТ',
             oreLib.str(), oreCount)
         sampAddChatMessage(u8:decode(line), -1)
+        if oreLib.stop.detail and oreLib.stop.detail ~= '' then
+            sampAddChatMessage('{FFAA00}[Miner] ' .. oreLib.stop.detail, -1)
+        end
     end)
     sampRegisterChatCommand('oreadd', function(arg)
         local m = tonumber(tostring(arg or ''):match('%d+') or '')
@@ -1609,8 +1714,16 @@ function main()
         end
     end)
     dbLoad()
-    routeLoadActive()
-    if cfg.routes.list == '' then saveRouteAs('вся шахта', MINE_ROUTE) end
+    local bundledRouteName = 'штатный патруль'
+    if not loadRouteFile(bundledRouteName) then
+        local previousRoute = cfg.routes.active
+        saveRouteAs(bundledRouteName, MINE_ROUTE)
+        if previousRoute and previousRoute ~= '' and previousRoute ~= bundledRouteName then
+            selectRoute(previousRoute)
+        end
+    else
+        routeLoadActive()
+    end
     if ui.cjrun.v  then setAnimGroupForChar(PLAYER_PED, 'PLAYER') end
     if ui.infrun.v then memory.setint8(0xB7CEE4, 1) end
     do
@@ -1744,8 +1857,9 @@ function main()
                                 -- подтверждённая добыча игроком (наша цель и недавно жали ALT) -> таймер респавна;
                                 -- просто исчезновение (другой игрок/десинк) -> пустая точка без прогноза.
                                 d.ct = nowS
-                                local confirmed = (lastMineKey == k) and ((nowClk - (lastMineT or -999)) < 8.0)
+                                local confirmed = (lastRewardKey == k) and (nowClk - lastRewardT < 8.0)
                                 d.timer = confirmed and true or false
+                                if confirmed then lastRewardKey = nil end
                                 changed = true
                             elseif d.ct == 0 then
                                 d.ct = nowS          -- впервые видим пустую точку: без таймера до первой добычи
@@ -1765,18 +1879,24 @@ function main()
             -- Debounced disk write: at most once every 5s instead of on every change.
             if changed then dbSaveDebounced() end
             if dbSavePending and (osclock() - lastDbSaveTime) > 5.0 then
-                dbSave()
+                dbSavePending = not dbSave()
                 lastDbSaveTime = osclock()
-                dbSavePending  = false
             end
         end
     end)
     -- Auto-Mine Thread
     lua_thread.create(function()
-        local lastMine = 0
+        local lastMine, lastAnimationAt = 0, -math.huge
         while true do
             wait(50)
-            if ui.automine.v and not ui.autoroute.v and not ui.bot_paused and not isCharDead(PLAYER_PED) and not isCharInAnyCar(PLAYER_PED) then
+            local now = osclock()
+            if ui.automine.v and not ui.autoroute.v and isCharPlayingAnim(PLAYER_PED, 'BOMBER_plant') then
+                lastAnimationAt = now
+            end
+            if now - lastAnimationAt >= 2.5 and freshOreScan() and ui.automine.v and not ui.autoroute.v and not ui.bot_paused
+                and not isCharDead(PLAYER_PED) and not isCharInAnyCar(PLAYER_PED)
+                and not oreLib.playerUnsteady() and not sampIsChatInputActive()
+                and not sampIsDialogActive() and not isPauseMenuActive() then
                 local px, py, pz = getCharCoordinates(PLAYER_PED)
                 -- Only scan the grid cells around the player (ore must be < 3m).
                 local near = false
@@ -1797,15 +1917,16 @@ function main()
                         end
                     end
                 end
-                local now     = osclock()
                 local trigger = near and (now - lastMine) > 1.2
                 local sx, sy, sz = getCharVelocity(PLAYER_PED)
                 local speed      = sqrt(sx*sx + sy*sy)
                 if trigger and speed < 0.05 and not isCharPlayingAnim(PLAYER_PED, 'BOMBER_plant') then
+                    oreLib.lastDigAttempt = now
                     setGameKeyState(21, 255)
                     setVirtualKeyDown(18, true)
                     wait(100)
                     setVirtualKeyDown(18, false)
+                    setGameKeyState(21, 0)
                     lastMine = osclock()
                 end
             end
@@ -1819,6 +1940,16 @@ function main()
         -- ---- camera-steer running ----
         local curAngle, tgtAngle, camActive = 0.0, 0.0, false
         local detourKey = nil
+        local movingForward = false
+        local function routeAllowed()
+            return ui.autoroute.v and not ui.bot_paused and not isCharDead(PLAYER_PED)
+                and not isCharInAnyCar(PLAYER_PED) and not sampIsChatInputActive()
+                and not sampIsDialogActive() and not isPauseMenuActive()
+        end
+        local function canNavigate()
+            return routeAllowed() and osclock() >= oreLib.recovery.untilAt and not oreLib.playerUnsteady()
+        end
+
         local function setTargetAngle(a)
             tgtAngle = a
             while tgtAngle > 360 do tgtAngle = tgtAngle - 360 end
@@ -1859,7 +1990,16 @@ function main()
             end)
         end
         local function stopMoving()
+            movingForward = false
             setGameKeyState(1, 0); setGameKeyState(16, 0); setGameKeyState(2, 0)
+        end
+        local function recoverSideways(side)
+            stopMoving()
+            local key = side < 0 and 'a' or 'd'
+            if not canNavigate() or not oreLib.cameraStepSafe(key, 1.5) then return end
+            setGameKeyState(2, side)
+            wait(250)
+            setGameKeyState(2, 0)
         end
         local function releaseCam()
             if not camActive then return end
@@ -1872,14 +2012,18 @@ function main()
                     px + vx * dist, py + vy * dist, pz + 0.8,
                     true, true, false, withObjects == true, false, false, false, false))
             end)
-            if not ok then return true end
-            return not hit
+            return ok and not hit
         end
         -- Обход препятствий: если впереди стена/объект/машина — ищем свободный угол
         -- (с «памятью» стороны объезда, чтобы не дёргаться влево-вправо).
         local avoidSign, avoidUntil = 1, 0
-        local function chooseHeading(cx, cy, cz, dx, dy, withObjects)
-            if rayClearAhead(cx, cy, cz, dx, dy, PROBE, withObjects) then return dx, dy end
+        local function chooseHeading(cx, cy, cz, dx, dy, withObjects, distance, context)
+            local groundDistance = mmin(1.4, distance)
+            if oreLib.groundCorridor(cx, cy, cz, dx, dy, groundDistance) then
+                if rayClearAhead(cx, cy, cz, dx, dy, PROBE, withObjects) then return dx, dy end
+            else
+                oreLib.noteEdge(cx, cy, cz, context)
+            end
             local nowT = osclock()
             if nowT > avoidUntil then avoidSign = (math.random() < 0.5) and 1 or -1 end
             local angles = { 24, 48, 72, 96, 120, 145 }
@@ -1887,7 +2031,8 @@ function main()
                 local r  = math.rad(mag * avoidSign)
                 local rx = dx * math.cos(r) - dy * math.sin(r)
                 local ry = dx * math.sin(r) + dy * math.cos(r)
-                if rayClearAhead(cx, cy, cz, rx, ry, PROBE, withObjects) then
+                if rayClearAhead(cx, cy, cz, rx, ry, PROBE, withObjects)
+                    and oreLib.groundCorridor(cx, cy, cz, rx, ry, groundDistance) then
                     avoidSign = (avoidSign >= 0) and 1 or -1
                     avoidUntil = nowT + 0.9
                     return rx, ry
@@ -1897,20 +2042,56 @@ function main()
                 local r  = math.rad(-mag * avoidSign)
                 local rx = dx * math.cos(r) - dy * math.sin(r)
                 local ry = dx * math.sin(r) + dy * math.cos(r)
-                if rayClearAhead(cx, cy, cz, rx, ry, PROBE, withObjects) then
+                if rayClearAhead(cx, cy, cz, rx, ry, PROBE, withObjects)
+                    and oreLib.groundCorridor(cx, cy, cz, rx, ry, groundDistance) then
                     avoidSign = -avoidSign
                     avoidUntil = nowT + 0.9
                     return rx, ry
                 end
             end
-            return dx, dy
+            return nil
+        end
+        local function steerAndMove(cx, cy, cz, vx, vy, distance, allowSprint, context)
+            if not vx or not vy or abs(vx) + abs(vy) < 0.001 then
+                stopMoving()
+                return 'blocked'
+            end
+            setTargetAngle(getHeadingFromVector2d(vx, vy))
+            smoothCam()
+            local adiff = abs(((tgtAngle - curAngle + 180) % 360) - 180)
+            if adiff > (movingForward and 40 or 25) then
+                stopMoving()
+                return 'turning'
+            end
+            -- The camera can still be turning. Check the actual heading before W.
+            if not oreLib.cameraStepSafe('w', mmin(1.4, distance)) then
+                stopMoving()
+                if adiff > 5 then return 'turning' end
+                oreLib.noteEdge(cx, cy, cz, context)
+                return 'blocked'
+            end
+            local mx, my = getCharVelocity(PLAYER_PED)
+            local velocity = sqrt(mx * mx + my * my)
+            if velocity > 0.08 and (mx * vx + my * vy) / velocity < 0.90
+                and not oreLib.groundCorridor(cx, cy, cz, mx / velocity, my / velocity, 1.2) then
+                stopMoving()
+                oreLib.noteEdge(cx, cy, cz, context)
+                return 'blocked'
+            end
+            local sprint = allowSprint and distance > 6 and adiff < 18
+                and oreLib.cameraStepSafe('w', 3.2)
+            movingForward = true
+            setGameKeyState(1, sprint and -255 or -128)
+            setGameKeyState(16, sprint and 1 or 0)
+            return 'moving'
         end
         local function nearbyReadyOreKey(px, py, pz)
+            if not freshOreScan() then return nil end
             local clk = osclock()
             local best, bestD = nil, 1e9
             local charsList = nil
             for k, d in pairs(oreDB) do
-                if d.active == true then
+                if d.active == true and math.abs(d.z - pz) < 4.5 then
                     local ban = routeBanned[k]
                     if (not ban or clk >= ban) then
                         local dist = getDist(px, py, pz, d.x, d.y, d.z)
@@ -1938,15 +2119,10 @@ function main()
         -- (detourKey set) when a ready ore appears nearby. Returns a status string.
         local function runToCoord(tx, ty, tz, arriveDist, watchOre, checkOccupied, targetKey)
             local lastDist, lastCheck, startT, oreT, bounces = 1e9, osclock(), osclock(), 0, 0
-            local lpx, lpy = nil, nil
-            while ui.autoroute.v and not ui.bot_paused do
-                if isCharDead(PLAYER_PED) or isCharInAnyCar(PLAYER_PED)
-
-                   or sampIsChatInputActive() or sampIsDialogActive() or isPauseMenuActive() then
-                    stopMoving(); return 'abort'
-                end
+            while canNavigate() do
                 local cx, cy, cz = getCharCoordinates(PLAYER_PED)
                 local dd = getDist(cx, cy, cz, tx, ty, tz)
+                if targetKey and not freshOreScan() then stopMoving(); return 'abort' end
                 if dd <= arriveDist then stopMoving(); return 'arrived' end
                 if checkOccupied and (osclock() - oreT) > 0.5 then
                     oreT = osclock()
@@ -1963,31 +2139,22 @@ function main()
                 local dx, dy = tx - cx, ty - cy
                 local dl = sqrt(dx * dx + dy * dy)
                 if dl > 0 then dx, dy = dx / dl, dy / dl end
-                local vx, vy = chooseHeading(cx, cy, cz, dx, dy, dd > 6.0)
-                setTargetAngle(getHeadingFromVector2d(vx, vy))
-                smoothCam()
-                local adiff = abs(((tgtAngle - curAngle + 180) % 360) - 180)
-                if adiff > 105.0 then
-                    setGameKeyState(1, 0); setGameKeyState(16, 0)       -- почти разворот: доворачиваем на месте
-                elseif dd > 6.0 and adiff < 35.0 then
-                    setGameKeyState(1, -255); setGameKeyState(16, 1)    -- спринт на прямых
-                else
-                    setGameKeyState(1, -255); setGameKeyState(16, 0)    -- на поворотах и у цели без спринта
+                local vx, vy = chooseHeading(cx, cy, cz, dx, dy, dd > 6.0, dd, 'ore')
+                local movement = steerAndMove(cx, cy, cz, vx, vy, dd, dd > 6.0, 'ore')
+                if movement == 'blocked' then stopMoving(); return 'stuck' end
+                if movement == 'turning' then
+                    lastDist, lastCheck = dd, osclock()
                 end
                 if (osclock() - lastCheck) >= STUCK_CHECK then
-                    local moved = (lpx ~= nil) and getDist(cx, cy, 0, lpx, lpy, 0) or 999.0
-                    if moved < STUCK_MIN_MOVE then
+                    local progress = lastDist - dd
+                    if progress < STUCK_MIN_MOVE then
                         bounces = bounces + 1
                         if bounces >= MAX_BOUNCE then stopMoving(); return 'stuck' end
-                        stopMoving()
-                        setVirtualKeyDown(0x20, true); wait(60); setVirtualKeyDown(0x20, false)  -- hop
-                        setGameKeyState(2, (bounces % 2 == 0) and -128 or 128)
-                        wait(300); setGameKeyState(2, 0)
+                        recoverSideways((bounces % 2 == 0) and -128 or 128)
                         avoidSign = -avoidSign
                     else
                         bounces = 0
                     end
-                    lpx, lpy = cx, cy
                     lastDist = dd; lastCheck = osclock()
                 end
                 if (osclock() - startT) > 14.0 then stopMoving(); return 'timeout' end  -- anti-freeze
@@ -2001,158 +2168,287 @@ function main()
             if d.active ~= true then return false end
             if isOreOccupied(d.x, d.y, d.z) then routeBanned[tgtKey] = osclock() + 6.0; return false end
             local st = runToCoord(d.x, d.y, d.z, 1.5, false, true, tgtKey)
-            if st == 'stuck' then routeBanned[tgtKey] = osclock() + BAN_TIME end
+            if st == 'stuck' or st == 'timeout' then routeBanned[tgtKey] = osclock() + BAN_TIME end
             return st == 'arrived'
         end
-        -- Если ALT нажат, а добыча не пошла (нет анимации BOMBER_plant) дольше 4 с:
-        -- отойти на несколько шагов назад (S) и вернуться к руде (W), затем снова жать ALT.
         local function stepBackAndReturn(tgtKey)
             local d = oreDB[tgtKey]
-            setGameKeyState(21, 0)
-            setVirtualKeyDown(18, false)
             stopMoving()
-            setVirtualKeyDown(0x53, true)           -- S: шаг назад от руды
-            wait(420 + math.random(0, 100))
-            setVirtualKeyDown(0x53, false)
-            wait(120)
-            if d then
-                setVirtualKeyDown(0x57, true)       -- W: обратно к руде
-                wait(440 + math.random(0, 100))
-                setVirtualKeyDown(0x57, false)
-                wait(120)
-                for i = 1, 2 do                      -- доводка, если всё ещё далеко
-                    local px, py, pz = getCharCoordinates(PLAYER_PED)
-                    if getDist(px, py, pz, d.x, d.y, d.z) > 1.8 then
-                        setVirtualKeyDown(0x57, true); wait(130); setVirtualKeyDown(0x57, false); wait(90)
-                    end
-                end
+            if not d or not canNavigate() or not freshOreScan() then return end
+            if not oreLib.cameraStepSafe('s', 1.8) then return end
+            setGameKeyState(1, 128)
+            wait(250)
+            setGameKeyState(1, 0)
+            if canNavigate() and freshOreScan() and d.active then
+                runToCoord(d.x, d.y, d.z, 1.0, false, true, tgtKey)
             end
-            stopMoving()
         end
-        -- Средняя длительность успешной добычи (по замерам): нужна для порога «ALT не срабатывает».
-        -- Если добыча идёт, руда исчезает за ~7-25 с (зависит от кирки), поэтому порог = 1.5*среднее + 1.5 с
-        -- (минимум 4 с), а не жёсткие 4 с — иначе шаг назад делался бы при каждой нормальной добыче.
         local mineDurEst = 0
-        local function waitAndMine(tgtKey)
-            local t = osclock()
-            local altT = 0
-            local altGap = tonumber(cfg.adv.alt_gap) or 0.6
-            if altGap < 0.25 then altGap = 0.25 end
-            local td = oreDB[tgtKey]
-            if td then oreLib.log(sfmt('[MINE] start (%.1f,%.1f,%.1f)', td.x, td.y, td.z)) end
-            local stallT = mineDurEst > 0 and (mineDurEst * 1.5 + 1.5) or 8.0
-            if stallT < 4.0 then stallT = 4.0 end
-            local sawAnim = false
-            local attemptT = osclock()
+        local function mineAt(tgtKey, td, attempt)
+            local started = osclock()
+            local attemptT, altT = started, -math.huge
+            local altGap = math.max(0.25, tonumber(cfg.adv.alt_gap) or 0.6)
+            local stallT = mineDurEst > 0 and math.min(15, math.max(4, mineDurEst * 0.5)) or 8
+            local lastAnimationAt, animationStartedAt, absentSince, staleSince
             local repositions = 0
-            while ui.autoroute.v and not ui.bot_paused and oreDB[tgtKey] do
-                if isCharDead(PLAYER_PED) or isCharInAnyCar(PLAYER_PED) then return end
-                if oreDB[tgtKey].active ~= true then
-                    local dur = osclock() - t
-                    oreLib.log(sfmt('[MINE] done in %.1fs', dur))
-                    if dur >= 0.8 and dur < 200.0 then
-                        mineDurEst = (mineDurEst > 0) and (mineDurEst * 0.6 + dur * 0.4) or dur
+            local settleTime = 2.5
+            stopMoving()
+
+            while routeAllowed() and oreDB[tgtKey] == td do
+                local now = osclock()
+                local px, py, pz = getCharCoordinates(PLAYER_PED)
+                local distance = getDist(px, py, pz, td.x, td.y, td.z)
+                local animating = isCharPlayingAnim(PLAYER_PED, 'BOMBER_plant')
+                if animating then
+                    animationStartedAt = animationStartedAt or now
+                    attempt.hasStarted = true
+                    lastAnimationAt = now
+                end
+
+                if oreLib.playerUnsteady() or distance > 3.5 then
+                    oreLib.releaseInput()
+                    oreLib.recovery.untilAt = now + 1.0
+                    oreLib.log(sfmt('[RECOVERY] перемещение или падение: цель %s, дистанция %.1f м', tgtKey, distance))
+                    return 'interrupted'
+                end
+                if attempt.rewardAt and not animating then
+                    local duration = attempt.rewardAt - (animationStartedAt or started)
+                    if duration >= 0.8 then
+                        mineDurEst = mineDurEst > 0 and (mineDurEst * 0.6 + duration * 0.4) or duration
                     end
+                    routeBanned[tgtKey] = now + 4
+                    oreLib.log(sfmt('[MINE] награда подтверждена за %.1f с', now - started))
                     return
                 end
-                lastMineKey = tgtKey; lastMineT = osclock()
-                stopMoving()
-                if isCharPlayingAnim(PLAYER_PED, 'BOMBER_plant') then sawAnim = true end
-                if (not sawAnim) and repositions < 2 and (osclock() - attemptT) > stallT then
-                    repositions = repositions + 1
-                    oreLib.log(sfmt('[MINE] добыча не идёт %.1fс (порог %.1fс) — отходим назад и возвращаемся (попытка %d)', osclock() - attemptT, stallT, repositions))
-                    stepBackAndReturn(tgtKey)
-                    attemptT = osclock()
-                    altT = 0
-                    sawAnim = false
-                elseif (osclock() - altT) > (altGap + math.random() * 0.25) then
-                    setGameKeyState(21, 255)
-                    setVirtualKeyDown(18, true)
-                    wait(90 + math.random(0, 40))
-                    setVirtualKeyDown(18, false)
-                    setGameKeyState(21, 0)
-                    altT = osclock()
+                if animating and now - animationStartedAt >= 120 then
+                    routeBanned[tgtKey] = now + 20
+                    oreLib.log('[MINE] анимация не закончилась за 120 с')
+                    return
+                end
+
+                if not freshOreScan() then
+                    staleSince = staleSince or now
+                    if not animating and now - math.max(staleSince, lastAnimationAt or staleSince) >= 6 then
+                        oreLib.log('[MINE] скан не восстановился, возвращаюсь на маршрут')
+                        return
+                    end
+                else
+                    staleSince = nil
+                    absentSince = td.active ~= true and (absentSince or now) or nil
+                    if not animating then
+                        if absentSince then
+                            if now - math.max(absentSince, lastAnimationAt or absentSince) >= settleTime then
+                                routeBanned[tgtKey] = now + 4
+                                oreLib.log('[MINE] руда исчезла без подтверждённой награды')
+                                return
+                            end
+                        elseif lastAnimationAt then
+                            if now - lastAnimationAt >= settleTime then
+                                oreLib.recovery.untilAt = now + 1
+                                oreLib.log('[RECOVERY] анимация завершилась без сообщения о добыче')
+                                return 'interrupted'
+                            end
+                        elseif now - attemptT >= stallT then
+                            if repositions >= 2 then
+                                routeBanned[tgtKey] = now + 20
+                                oreLib.log('[MINE] анимация добычи не началась после повторных попыток')
+                                return
+                            end
+                            repositions = repositions + 1
+                            oreLib.log(sfmt('[MINE] добыча не началась, повторный подход %d', repositions))
+                            stepBackAndReturn(tgtKey)
+                            attemptT, altT = osclock(), -math.huge
+                        elseif now - altT > altGap + math.random() * 0.25 then
+                            attempt.hasStarted = true
+                            lastMineKey, lastMineT = tgtKey, now
+                            oreLib.lastDigAttempt = now
+                            setGameKeyState(21, 255)
+                            setVirtualKeyDown(18, true)
+                            wait(90 + math.random(0, 40))
+                            setVirtualKeyDown(18, false)
+                            setGameKeyState(21, 0)
+                            altT = osclock()
+                        end
+                    end
                 end
                 wait(80)
-                if (osclock() - t) > 35.0 then
-                    oreLib.log(sfmt('[MINE] timeout in %.1fs', osclock() - t))
-                    routeBanned[tgtKey] = osclock() + 20.0
-                    return
-                end
             end
+        end
+
+        local function returnToOre(tgtKey, td, attempt)
+            local deadline = osclock() + 8
+            while routeAllowed() and oreDB[tgtKey] == td and osclock() < deadline do
+                if attempt.rewardAt then return 'rewarded' end
+                if canNavigate() and freshOreScan() then
+                    if not td.active then return 'gone' end
+                    local x, y, z = getCharCoordinates(PLAYER_PED)
+                    if abs(td.z - z) > 3.5 or getDist(x, y, z, td.x, td.y, td.z) > 18 then
+                        return 'too_far'
+                    end
+                    syncCamAngle()
+                    local arrived = walkToOre(tgtKey)
+                    if attempt.rewardAt then return 'rewarded' end
+                    if not routeAllowed() then return 'stopped' end
+                    if arrived and oreDB[tgtKey] == td then return 'arrived' end
+                    return 'unreachable'
+                end
+                wait(100)
+            end
+            return routeAllowed() and 'expired' or 'stopped'
+        end
+
+        local function waitAndMine(tgtKey)
+            local td = oreDB[tgtKey]
+            if not td then return end
+            local retries, maxRetries = 0, 2
+            local attempt = {key = tgtKey}
+            oreLib.mining = attempt
+            oreLib.log(sfmt('[MINE] start (%.1f,%.1f,%.1f)', td.x, td.y, td.z))
+            while mineAt(tgtKey, td, attempt) == 'interrupted' do
+                if retries >= maxRetries then
+                    routeBanned[tgtKey] = osclock() + 20
+                    oreLib.log('[RECOVERY] лимит повторных подходов, выбираю новую цель')
+                    break
+                end
+                retries = retries + 1
+                oreLib.recovery.active = true
+                oreLib.log(sfmt('[RECOVERY] возврат к цели %s, попытка %d/%d', tgtKey, retries, maxRetries))
+                local result = returnToOre(tgtKey, td, attempt)
+                oreLib.recovery.active = false
+                if result ~= 'arrived' then
+                    if result ~= 'stopped' then
+                        local cooldown = result == 'rewarded' and 4 or 20
+                        routeBanned[tgtKey] = math.max(routeBanned[tgtKey] or 0, osclock() + cooldown)
+                    end
+                    oreLib.log(sfmt('[RECOVERY] завершение повторного подхода: %s (%s)', tgtKey, result))
+                    break
+                end
+                attempt = {key = tgtKey}
+                oreLib.mining = attempt
+            end
+            oreLib.mining = nil
         end
         -- ---- smooth route follower (look-ahead, never stops between dense points) ----
         local LOOKAHEAD = 7.0
-        local routeIdx  = 1
+        local routeIdx, direction = 1, 1
+        local lastPlanAt, plan, plannedRoute = 0, nil, nil
+        local forecastBlocked = {}
+        local holdUntil = nil
+        local function setPatrol(mode)
+            oreLib.patrol = plan and mode == 'forecast'
+                and {mode = mode, index = plan.index, at = plan.at}
+                or {mode = mode}
+        end
+        local function nextWaypoint(index, steps)
+            return (index - 1 + direction * (steps or 1)) % #MINE_ROUTE + 1
+        end
         local function followRoute()
             local lastCheck = osclock()
             local lpx, lpy  = getCharCoordinates(PLAYER_PED)
             local oreT, bounces = 0, 0
-            local idxTimer, prevIdx = osclock(), routeIdx
-            while ui.autoroute.v and not ui.bot_paused do
-                if isCharDead(PLAYER_PED) or isCharInAnyCar(PLAYER_PED)
-
-                   or sampIsChatInputActive() or sampIsDialogActive() or isPauseMenuActive() then
-                    stopMoving(); return 'abort'
-                end
+            local idxTimer, prevIdx, bestDistance = osclock(), routeIdx, math.huge
+            while canNavigate() do
                 if #MINE_ROUTE == 0 then stopMoving(); return 'abort' end
-                if routeIdx > #MINE_ROUTE then routeIdx = 1 end
+                if plannedRoute ~= MINE_ROUTE or routeIdx > #MINE_ROUTE then
+                    local x, y, z = getCharCoordinates(PLAYER_PED)
+                    routeIdx, direction = nearestRouteIdx(x, y, z), 1
+                    plan, plannedRoute, lastPlanAt = nil, MINE_ROUTE, 0
+                end
                 local cx, cy, cz = getCharCoordinates(PLAYER_PED)
                 -- detour to a ready ore nearby?
                 if (osclock() - oreT) > 0.3 then
                     oreT = osclock()
                     local k = nearbyReadyOreKey(cx, cy, cz)
-                    if k then detourKey = k; return 'ore' end
+                    if k then
+                        plan, holdUntil = nil, nil
+                        setPatrol('ore')
+                        detourKey = k
+                        stopMoving()
+                        return 'ore'
+                    end
+                    local now = ostime()
+                    if not tobool(cfg.adv.forecast_patrol) or not freshOreScan() then
+                        plan, holdUntil = nil, nil
+                    elseif plan and (not oreDB[plan.key] or not oreDB[plan.key].timer or now > plan.at + 40) then
+                        plan = nil
+                    end
+                    if not plan and tobool(cfg.adv.forecast_patrol) and freshOreScan() and now - lastPlanAt >= 4 then
+                        lastPlanAt = now
+                        local wp = MINE_ROUTE[routeIdx]
+                        local entry = getDist(cx, cy, cz, wp.x, wp.y, wp.z)
+                        plan = oreLib.planPatrol(MINE_ROUTE, routeIdx, entry, now, tonumber(cfg.main.spawn_time) or 380, forecastBlocked)
+                        if plan then direction, holdUntil = plan.direction, nil end
+                    end
+                    setPatrol(plan and 'forecast' or 'patrol')
                 end
                 -- advance past waypoints already reached
-                local g1 = 0
+                local g1, waiting = 0, false
                 while g1 < #MINE_ROUTE
                       and getDist(cx, cy, cz, MINE_ROUTE[routeIdx].x, MINE_ROUTE[routeIdx].y, MINE_ROUTE[routeIdx].z) < ROUTE_ARRIVE do
-                    routeIdx = routeIdx + 1; if routeIdx > #MINE_ROUTE then routeIdx = 1 end
+                    if plan and routeIdx == plan.index then
+                        local now = ostime()
+                        if not holdUntil then holdUntil = math.min(now + 4, plan.at + 1) end
+                        if now < holdUntil then waiting = true; break end
+                        holdUntil = nil
+                        forecastBlocked[plan.key] = now + 45
+                        plan = nil
+                        setPatrol('patrol')
+                    end
+                    routeIdx = nextWaypoint(routeIdx)
                     g1 = g1 + 1
                 end
                 -- anti-circling: if the current waypoint can't be reached within a few
                 -- seconds (unreachable/elevated point), skip it instead of orbiting forever
-                if routeIdx ~= prevIdx then
-                    prevIdx = routeIdx; idxTimer = osclock()
-                elseif (osclock() - idxTimer) > 4.0 then
-                    routeIdx = routeIdx + 1; if routeIdx > #MINE_ROUTE then routeIdx = 1 end
-                    prevIdx = routeIdx; idxTimer = osclock()
+                local wp = MINE_ROUTE[routeIdx]
+                local wpDistance = getDist(cx, cy, cz, wp.x, wp.y, wp.z)
+                if waiting or routeIdx ~= prevIdx or wpDistance < bestDistance - 0.5 then
+                    prevIdx, idxTimer, bestDistance = routeIdx, osclock(), wpDistance
+                elseif osclock() - idxTimer > 4.0 then
+                    if plan and routeIdx == plan.index then
+                        forecastBlocked[plan.key] = ostime() + 45
+                        plan = nil
+                        setPatrol('patrol')
+                    end
+                    routeIdx = nextWaypoint(routeIdx)
+                    prevIdx, idxTimer, bestDistance = routeIdx, osclock(), math.huge
                 end
                 -- aim at a point a few metres further along -> continuous running
                 local ti, tw = routeIdx, MINE_ROUTE[routeIdx]
                 local acc = getDist(cx, cy, cz, tw.x, tw.y, tw.z)
                 local g2 = 0
-                while acc < LOOKAHEAD and g2 < 8 do
-                    local ni = ti + 1; if ni > #MINE_ROUTE then ni = 1 end
+                while not waiting and acc < LOOKAHEAD and g2 < 8 and (not plan or ti ~= plan.index) do
+                    local ni = nextWaypoint(ti)
                     local nw = MINE_ROUTE[ni]
-                    acc = acc + getDist(tw.x, tw.y, tw.z, nw.x, nw.y, nw.z)
+                    local segment = getDist(tw.x, tw.y, tw.z, nw.x, nw.y, nw.z)
+                    if segment > 12.0 or (tw.x - cx) * (nw.x - tw.x) + (tw.y - cy) * (nw.y - tw.y) < 0 then break end
+                    acc = acc + segment
                     ti, tw = ni, nw; g2 = g2 + 1
                 end
                 -- eyes: clear direction toward the look-ahead point
                 local dx, dy = tw.x - cx, tw.y - cy
                 local dl = sqrt(dx * dx + dy * dy)
                 if dl > 0 then dx, dy = dx / dl, dy / dl end
-                local vx, vy = chooseHeading(cx, cy, cz, dx, dy, true)
-                setTargetAngle(getHeadingFromVector2d(vx, vy))
-                smoothCam()
-                local adiff = abs(((tgtAngle - curAngle + 180) % 360) - 180)
-                if adiff > 105.0 then
-                    setGameKeyState(1, 0); setGameKeyState(16, 0)       -- почти разворот: доворачиваем на месте
-                elseif adiff < 40.0 then
-                    setGameKeyState(1, -255); setGameKeyState(16, 1)    -- спринт на прямых
+                local movement = 'waiting'
+                if waiting then
+                    stopMoving()
                 else
-                    setGameKeyState(1, -255); setGameKeyState(16, 0)    -- на поворотах без спринта
+                    local context = 'route ' .. routeIdx
+                    local vx, vy = chooseHeading(cx, cy, cz, dx, dy, true, dl, context)
+                    movement = steerAndMove(cx, cy, cz, vx, vy, dl, true, context)
                 end
+                if movement == 'turning' then idxTimer = osclock() end
                 -- stuck detection by actual player movement
-                if (osclock() - lastCheck) >= STUCK_CHECK then
+                if movement ~= 'moving' then
+                    lpx, lpy, lastCheck = cx, cy, osclock()
+                elseif (osclock() - lastCheck) >= STUCK_CHECK then
                     if getDist(cx, cy, 0, lpx, lpy, 0) < STUCK_MIN_MOVE then
                         bounces = bounces + 1
-                        stopMoving()
-                        setVirtualKeyDown(0x20, true); wait(60); setVirtualKeyDown(0x20, false)   -- hop
-                        setGameKeyState(2, (bounces % 2 == 0) and -128 or 128); wait(250); setGameKeyState(2, 0)
+                        recoverSideways((bounces % 2 == 0) and -128 or 128)
                         if bounces >= MAX_BOUNCE then
-                            routeIdx = routeIdx + 3; if routeIdx > #MINE_ROUTE then routeIdx = routeIdx - #MINE_ROUTE end
+                            if plan then forecastBlocked[plan.key] = ostime() + 45 end
+                            plan = nil
+                            setPatrol('patrol')
+                            routeIdx = nextWaypoint(routeIdx, 3)
                             bounces = 0
                         end
                     else
@@ -2168,16 +2464,13 @@ function main()
         -- ---- hybrid main loop ----
         local resync, wasActive = true, false
         while true do
-            if ui.autoroute.v and not ui.bot_paused
-               and not isCharDead(PLAYER_PED)
-               and not isCharInAnyCar(PLAYER_PED)
-               and not sampIsChatInputActive()
-               and not sampIsDialogActive()
-               and not isPauseMenuActive() then
+            if canNavigate() then
                 local px, py, pz = getCharCoordinates(PLAYER_PED)
                 if not wasActive then resync = true; wasActive = true; syncCamAngle() end
                 local oreKey = nearbyReadyOreKey(px, py, pz)
                 if oreKey then
+                    plan = nil
+                    setPatrol('ore')
                     routeTarget = oreKey
                     if walkToOre(oreKey) then waitAndMine(oreKey) end
                     resync = true                       -- recompute nearest waypoint after detour
@@ -2195,6 +2488,8 @@ function main()
                     wait(500)
                 end
             else
+                plan = nil
+                setPatrol('idle')
                 releaseCam()
                 wasActive = false
                 wait(300)
@@ -2209,7 +2504,7 @@ function main()
         while true do
             wait(120)
             local ok, err = pcall(function()
-                if isCharDead(PLAYER_PED) or isCharInAnyCar(PLAYER_PED) then
+                if ui.bot_paused or oreLib.stop.reason or isCharDead(PLAYER_PED) or isCharInAnyCar(PLAYER_PED) then
                     anchorX, anchorY, anchorZ, idleSince = nil, nil, nil, nil
                     return
                 end
@@ -2218,7 +2513,8 @@ function main()
                 local vx, vy, vz = getCharVelocity(PLAYER_PED)
                 local spd = sqrt(vx * vx + vy * vy)
                 if ui.autohop.v and spd > 2.0 and (osclock() - lastJump) > (0.22 + math.random() * 0.16)
-                   and not isCharPlayingAnim(PLAYER_PED, 'BOMBER_plant') then
+                   and not isCharPlayingAnim(PLAYER_PED, 'BOMBER_plant')
+                   and oreLib.groundCorridor(px, py, pz, vx / spd, vy / spd, 4.0) then
                     setVirtualKeyDown(0x20, true)
                     wait(45)
                     setVirtualKeyDown(0x20, false)
@@ -2229,10 +2525,15 @@ function main()
                         anchorX, anchorY, anchorZ, idleSince = px, py, pz, osclock()
                     elseif getDist(px, py, pz, anchorX, anchorY, anchorZ) > 1.2 then
                         anchorX, anchorY, anchorZ, idleSince = px, py, pz, osclock()
-                    elseif (osclock() - idleSince) > 25.0 and not isCharPlayingAnim(PLAYER_PED, 'BOMBER_plant') then
+                    elseif (osclock() - idleSince) > 25.0 and not isCharPlayingAnim(PLAYER_PED, 'BOMBER_plant')
+                        and oreLib.cameraStepSafe('d', 1.0) then
                         -- микро-шаг вбок и обратно: персонаж остаётся на месте, активность для анти-AFK идёт
                         setGameKeyState(2, 96)
                         wait(110)
+                        if ui.bot_paused or oreLib.stop.reason or not oreLib.cameraStepSafe('a', 1.0) then
+                            setGameKeyState(2, 0)
+                            return
+                        end
                         setGameKeyState(2, -96)
                         wait(110)
                         setGameKeyState(2, 0)
@@ -2269,25 +2570,7 @@ function main()
         local stateFile     = cfgDir .. 'ai_queue.state'
         local ackDir        = cfgDir .. 'ai_ack\\'
         local statusFile    = cfgDir .. 'ai_status.txt'
-        local okffi = pcall(function()
-            ffi.cdef[[ int MoveFileExA(const char* lpExistingFileName, const char* lpNewFileName, unsigned long dwFlags); ]]
-        end)
-        local function atomicWrite(path, content)
-            local tmp = path .. '.tmp'
-            local f = io.open(tmp, 'w')
-            if not f then return false end
-            f:write(content); f:close()
-            local moved = false
-            if okffi then
-                local okc, res = pcall(function() return ffi.C.MoveFileExA(tmp, path, 9) end)
-                moved = okc and res ~= 0
-            end
-            if not moved then
-                os.remove(path)
-                moved = os.rename(tmp, path) and true or false
-            end
-            return moved
-        end
+        local atomicWrite = oreLib.atomicWrite
         local setMap = {
             ['adv.autoroute']    = function(v) ui.autoroute.v = (v ~= 0); cfg.adv.autoroute = (v ~= 0) end,
             ['adv.esp_smart']    = function(v) ui.esp_smart.v = (v ~= 0); cfg.adv.esp_smart = (v ~= 0) end,
@@ -2328,16 +2611,18 @@ function main()
                 end
                 return false, 'нужен номер модели'
             elseif cmd == 'pause' then
-                ui.bot_paused = true; return true, 'пауза'
+                ui.bot_paused = true; oreLib.releaseInput(); return true, 'пауза'
             elseif cmd == 'resume' then
                 ui.bot_paused = false; return true, 'продолжено'
             elseif cmd == 'mine_on' then
                 ui.autoroute.v = true; ui.automine.v = true
                 cfg.adv.autoroute = true; cfg.main.automine = true; ui.bot_paused = false
                 oreLib.stop.reason = nil; oreLib.stop.at = 0; oreLib.stop.detail = nil
+                oreLib.recovery.untilAt = 0
                 saveCfg()
                 return true, 'шахта включена (ручной запуск)'
             elseif cmd == 'mine_off' then
+                oreLib.releaseInput()
                 ui.autoroute.v = false; ui.automine.v = false
                 cfg.adv.autoroute = false; cfg.main.automine = false; saveCfg()
                 return true, 'шахта выключена'
@@ -2359,12 +2644,13 @@ function main()
             ackDirReady = true
         end
         local function writeAck(id, ok, result)
-            pcall(function()
+            local written, result = pcall(function()
                 ensureAckDir()
                 local res = tostring(result or ''):gsub('[\r\n]+', ' ')
                 local txt = 'id=' .. id .. '\nok=' .. (ok and '1' or '0') .. '\nresult=' .. res .. '\ntime=' .. tostring(ostime()) .. '\n'
-                atomicWrite(ackDir .. id .. '.txt', txt)
+                return atomicWrite(ackDir .. id .. '.txt', txt)
             end)
+            return written and result
         end
         local stateOffset = nil
         do
@@ -2383,6 +2669,7 @@ function main()
             if af then af:close(); return true end
             return false
         end
+        local pendingAck
         local function processQueue()
             local f = io.open(queueFile, 'rb')
             if not f then return end
@@ -2405,18 +2692,23 @@ function main()
                 local nl = data:find('\n', pos, true)
                 if not nl then break end
                 local line = data:sub(pos, nl - 1):gsub('\r', '')
-                consumed = nl
                 pos = nl + 1
                 if line ~= '' then
                     local id, cmdText = line:match('^(%S+)%s+(.-)%s*$')
                     if id and cmdText and cmdText ~= '' then
                         if not ackExists(id) then
-                            local ok, res = runCommand(cmdText)
-                            writeAck(id, ok, res)
+                            if not pendingAck or pendingAck.id ~= id then
+                                local ok, result = runCommand(cmdText)
+                                pendingAck = {id = id, ok = ok, result = result}
+                            end
+                            local ok, res = pendingAck.ok, pendingAck.result
+                            if not writeAck(id, ok, res) then break end
+                            pendingAck = nil
                             oreLib.log('[CMD] ' .. id .. ' ' .. cmdText .. ' -> ' .. (ok and 'ok' or 'fail') .. ' ' .. tostring(res))
                         end
                     end
                 end
+                consumed = nl
             end
             if consumed > 0 then saveOffset(off + consumed) end
         end
@@ -2482,11 +2774,22 @@ function main()
             kv('scan', oreLib.scan.ok and 'ok' or 'error')
             kv('scan_ok_at', floor(oreLib.scan.lastOkAt or 0))
             if oreLib.scan.error then kv('scan_error', oreLib.scan.error) end
-            if oreLib.stop.reason then kv('stop_reason', oreLib.stop.reason); kv('stop_at', oreLib.stop.at or 0) end
+            if oreLib.stop.reason then
+                kv('stop_reason', oreLib.stop.reason)
+                kv('stop_at', oreLib.stop.at or 0)
+                kv('stop_detail', (oreLib.stop.detail or ''):gsub('[\r\n]+', ' '))
+            end
+            kv('recovering', (oreLib.recovery.active or osclock() < oreLib.recovery.untilAt) and 1 or 0)
             kv('player_x', string.format('%.2f', px))
             kv('player_y', string.format('%.2f', py))
             kv('player_z', string.format('%.2f', pz))
             kv('route', cfg.routes.active or '')
+            kv('patrol_mode', oreLib.patrol.mode)
+            if oreLib.patrol.mode == 'forecast' then
+                kv('patrol_waypoint', oreLib.patrol.index)
+                kv('patrol_spawn_eta', math.max(0, oreLib.patrol.at - nowS))
+            end
+            oreLib.summary = {ready = ready, soon = soon, mined = minedSpots}
             kv('hospital_guard', tobool(cfg.main.hospital) and 1 or 0)
             kv('hospital_points', #oreLib.hosp.points)
             kv('in_hospital', oreLib.hosp.isPos(px, py, pz) and 1 or 0)
@@ -2514,41 +2817,32 @@ function main()
             if not okLoop then oreLib.log('[API-ERR] loop: ' .. tostring(errLoop)) end
         end
     end)
-    -- Hospital guard: при смерти/больнице выключаем бота и запоминаем точку больницы
+    -- Confirm state across two samples before ending an active session.
     lua_thread.create(function()
-        local wasDead = false
-        local deadAt = nil
-        local deadX, deadY, deadZ = 0, 0, 0
+        local deadSamples, hospitalSamples = 0, 0
         while true do
             wait(250)
-            if tobool(cfg.main.hospital) then
+            if tobool(cfg.main.hospital) and (ui.autoroute.v or ui.automine.v) then
                 local px, py, pz = getCharCoordinates(PLAYER_PED)
-                local dead = isCharDead(PLAYER_PED)
-                if dead then
-                    if not wasDead then
-                        wasDead = true
-                        deadAt = osclock()
-                        deadX, deadY, deadZ = px, py, pz
-                        if ui.autoroute.v or ui.automine.v then
-                            oreLib.hosp.disable('Вы погибли — бот выключен (больница)')
-                        end
-                    end
-                elseif wasDead then
-                    wasDead = false
-                    -- если после смерти персонажа перенесло в другое место — это и есть больница, запоминаем
-                    if deadAt and (osclock() - deadAt) < 180 and getDist(px, py, pz, deadX, deadY, deadZ) > 30.0 then
-                        oreLib.hosp.add(px, py, pz)
-                    end
-                    if ui.autoroute.v or ui.automine.v then
-                        oreLib.hosp.disable('Вы в больнице — бот выключен')
-                    else
-                        sampAddChatMessage(u8:decode(u8'{FFAA00}[Miner] Вы в больнице — бот выключен. /mine - включить снова.'), -1)
-                    end
-                elseif oreLib.hosp.isPos(px, py, pz) then
-                    if ui.autoroute.v or ui.automine.v then
-                        oreLib.hosp.disable('Вы в больнице — бот выключен')
-                    end
+                if isCharDead(PLAYER_PED) then
+                    deadSamples = deadSamples + 1
+                else
+                    deadSamples = 0
                 end
+                local inHospital = not oreLib.inMine(px, py, pz) and oreLib.hosp.isPos(px, py, pz)
+                if inHospital and not isCharPlayingAnim(PLAYER_PED, 'BOMBER_plant')
+                    and osclock() - oreLib.lastDigAttempt >= 4 then
+                    hospitalSamples = hospitalSamples + 1
+                else
+                    hospitalSamples = 0
+                end
+                if deadSamples >= 2 then
+                    oreLib.hosp.disable('death', 'Вы погибли — бот выключен')
+                elseif hospitalSamples >= 2 then
+                    oreLib.hosp.disable('hospital', 'Персонаж в сохранённой точке больницы')
+                end
+            else
+                deadSamples, hospitalSamples = 0, 0
             end
         end
     end)
@@ -2713,32 +3007,41 @@ end
 function hook.onDisplayGameText(style, time, text)
     if type(text) == 'string' then oreLib.log('[GT] ' .. text) end
     if type(text) ~= 'string' then return end
-    local t = text:lower()
-    local typ
-    if     t:find('stone')  then typ = 1
-    elseif t:find('bronze') then typ = 2
-    elseif t:find('silver') then typ = 3
-    elseif t:find('gold')   then typ = 4
-    elseif t:find('metal')  then typ = 5 end
-    if not typ then return end
-    local amt = tonumber(t:match('(%d+)')) or 1
+    local t = text:lower():gsub('~[%w_]+~', ''):gsub('{%x%x%x%x%x%x}', '')
+    local name, count = t:match('^%s*(%a+)%s*%+%s*(%d+)%s*$')
+    local typ = ({stone = 1, bronze = 2, silver = 3, gold = 4, metal = 5})[name]
+    local amt = tonumber(count)
+    if not typ or not amt or amt < 1 then return end
     _G.minedStats[typ] = (_G.minedStats[typ] or 0) + amt
     -- tag the ore we just mined (nearest spot)
     -- which ore did we just mine? prefer the bot's active mining target,
     -- else the ore we are standing right on (tight radius) -- avoids tagging the next ore
     local key
-    if lastMineKey and oreDB[lastMineKey] and (osclock() - lastMineT) < 6.0 then
-        key = lastMineKey
-    else
-        local px, py, pz = getCharCoordinates(PLAYER_PED)
-        local best, bd = nil, 1e9
+    local px, py, pz = getCharCoordinates(PLAYER_PED)
+    local attempt = oreLib.mining
+    local target = attempt and oreDB[attempt.key]
+    if target and attempt.hasStarted and getDist(px, py, pz, target.x, target.y, target.z) <= 3.5 then
+        key = attempt.key
+        attempt.rewardAt = attempt.rewardAt or osclock()
+    elseif lastMineKey and oreDB[lastMineKey] and (osclock() - lastMineT) < 6.0 then
+        local recent = oreDB[lastMineKey]
+        if getDist(px, py, pz, recent.x, recent.y, recent.z) <= 3.5 then key = lastMineKey end
+    end
+    if not key then
+        local best, bd = nil, 3.5
         for k, d in pairs(oreDB) do
             local dist = getDist(px, py, pz, d.x, d.y, d.z)
             if dist < bd then bd = dist; best = k end
         end
-        if best and bd < 3.5 then key = best end
+        key = best
     end
     if key and oreDB[key] then
+        local spot = oreDB[key]
+        if spot.active then
+            lastRewardKey, lastRewardT = key, osclock()
+        elseif spot.ct and spot.ct > 0 and os.time() - spot.ct <= 3 then
+            spot.timer = true
+        end
         oreDB[key].type   = typ
         oreDB[key].locked = true
         dbSaveDebounced()
@@ -2747,31 +3050,78 @@ end
 -- ============================================================
 -- Hook: auto-respond to incoming /b chat messages
 -- ============================================================
+function oreLib.lowerGameText(text)
+    -- SA-MP chat uses CP1251. Lua's string.lower may only handle ASCII.
+    return (text:lower():gsub('[\192-\223]', function(char)
+        return string.char(char:byte() + 32)
+    end):gsub('\168', '\184'))
+end
+
+function oreLib.noticeText(text)
+    local normalized = oreLib.lowerGameText(text)
+    normalized = normalized:gsub('{%x%x%x%x%x%x%x%x}', ''):gsub('{%x%x%x%x%x%x}', '')
+    normalized = normalized:gsub('^%s+', ''):gsub('%s+$', '')
+    normalized = normalized:gsub('^%[сервер%]%s*[:%-]?%s*', '')
+    return normalized:gsub('^%[администрация%]%s*[:%-]?%s*', '')
+end
+
+function oreLib.adminNotice(text)
+    if text:find('снят', 1, true) or text:find('размороз', 1, true)
+        or text:find('окончен', 1, true) or text:find('завершен', 1, true)
+        or text:find('завершён', 1, true) or text:find('?', 1, true) then return end
+
+    local passive = text:gsub('^вы были ', 'вы ')
+    if passive:match('^вы заморожены администратором[%s%.!]') or passive == 'вы заморожены администратором' then
+        return 'freeze'
+    end
+
+    local action = text:match('^администратор%s+(.+)$')
+    if action then
+        -- An optional nickname and player ID can precede the action.
+        if not action:match('^заморозил%s') and not action:match('^наблюдает%s')
+            and not action:match('^начал%s') and not action:match('^следит%s') then
+            local tail, count = action:gsub('^[%w_.%-]+%[%d+%]%s+', '', 1)
+            action = count > 0 and tail or action:gsub('^[%w_.%-]+%s+', '', 1)
+        end
+        local sentence = action .. ' '
+        if sentence:match('^заморозил вас[%s%.!]') then return 'freeze' end
+        if sentence:match('^начал наблюдение за вами[%s%.!]') or sentence:match('^наблюдает за вами[%s%.!]')
+            or sentence:match('^следит за вами[%s%.!]') then return 'spec' end
+    end
+    if text == 'за вами наблюдает администратор'
+        or text:match('^за вами наблюдает администратор[%s%.!]') then return 'spec' end
+end
+
+function oreLib.isHospitalNotice(text)
+    if text:find('?', 1, true) then return false end
+    return text:find('^вы попали в больниц') or text:find('^вы находитесь в больниц')
+        or text:find('^вас доставили в больниц') or text:find('^вас доставили в госпитал')
+end
+
+function oreLib.isMissingToolNotice(text)
+    return (text:find('купить у лари', 1, true) or text:find('купите у лари', 1, true))
+        and (text:find('инструмент', 1, true) or text:find('кирк', 1, true))
+end
+
 function hook.onServerMessage(color, text)
     if type(text) == 'string' then oreLib.log('[CHAT] ' .. text) end
-    if type(text) == 'string' then
-        local ltA = text:lower()
-        local botOn = ui.autoroute.v or ui.automine.v
-        local cleared = ltA:find('снят') ~= nil or ltA:find('размороз') ~= nil or ltA:find('окончен') ~= nil
-        if botOn and not cleared and (ltA:find('замороз') or ltA:find('заморож') or ltA:find('фриз')) then
-            oreLib.adminStop('admin_freeze', text)
-        elseif botOn and (ltA:find('наблюдает за вами') or ltA:find('следит за вами') or ltA:find('режим наблюдения') or ltA:find('на спек') or ltA:find('спектейт')) then
-            oreLib.adminStop('admin_spec', text)
-        end
-    end
-    if type(text) == 'string' and tobool(cfg.main.hospital) then
-        local lt = text:lower()
-        if (lt:find('больниц') or lt:find('госпитал')) and (ui.autoroute.v or ui.automine.v) then
-            local hx, hy, hz = getCharCoordinates(PLAYER_PED)
-            if not oreLib.inMine(hx, hy, hz) then oreLib.hosp.add(hx, hy, hz) end
-            oreLib.hosp.disable('Вы попали в больницу — бот выключен')
-        end
-    end
     if type(text) == 'string' and (ui.autoroute.v or ui.automine.v) then
-        local lt2 = text:lower()
-        if lt2:find('инструмент') and (lt2:find('лари') or lt2:find('купить')) then
+        local notice = oreLib.noticeText(text)
+        local admin = oreLib.adminNotice(notice)
+        if admin == 'freeze' then
+            oreLib.adminStop('admin_freeze', text)
+        elseif admin == 'spec' then
+            oreLib.adminStop('admin_spec', text)
+        elseif tobool(cfg.main.hospital) and oreLib.isHospitalNotice(notice) then
+            local hx, hy, hz = getCharCoordinates(PLAYER_PED)
+            if isCharDead(PLAYER_PED) or (not oreLib.inMine(hx, hy, hz) and oreLib.hosp.isPos(hx, hy, hz)) then
+                oreLib.hosp.disable('hospital', 'Подтверждена госпитализация')
+            else
+                oreLib.log('[HOSPITAL] уведомление без подтверждения по состоянию игрока: ' .. text)
+            end
+        elseif osclock() - oreLib.lastDigAttempt < 4 and oreLib.isMissingToolNotice(notice) then
             oreLib.log('[NOTOOL] ' .. text)
-            oreLib.hosp.disable('Нет кирки для добычи (купите у Лари) — бот выключен')
+            oreLib.hosp.disable('missing_tool', 'Нет кирки для добычи (купите у Лари)')
             return
         end
     end

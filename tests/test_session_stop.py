@@ -158,8 +158,8 @@ class LimitsTests(unittest.TestCase):
 
     def test_time_limit(self) -> None:
         engine, _ = make_engine(self.dir, extra={"session_limits": {"enabled": True, "max_duration_min": 1}})
-        engine.session.start(0.0, wall=time.time() - 120.0)
-        engine._check_limits(0.0)
+        engine.session.start(0.0, wall=time.time())
+        engine._check_limits(120.0)
         self.assertEqual(engine.stop_reason, STOP_LIMIT_TIME)
         self.assertIn("1", engine.stop_detail)
 
@@ -225,6 +225,26 @@ class SignalMonitorTests(unittest.TestCase):
         for text in ("окно игры не в фокусе", "нет подтверждения", "застрял", "проверка связи", "AFK 00:20"):
             self.assertIsNone(mon.classify(text))
 
+    def test_generic_mining_and_chat_text_does_not_stop(self) -> None:
+        mon = AdminSignalMonitor(None)
+        for text in (
+            "Руда заморожена. Повторите попытку.", "Игрок: Администратор наблюдает за вами",
+            "[Реклама] Фриз, больница, режим наблюдения", "Вы заморожены",
+            "Вы были заморожены администратором?", "Заморозка снята",
+            "Администратор Ivan заморозил другого игрока", "Администратор Ivan завершил наблюдение за вами",
+        ):
+            with self.subTest(text=text):
+                self.assertIsNone(mon.classify(text))
+
+    def test_moonloader_log_supports_cp1251_and_split_utf8(self) -> None:
+        mon = AdminSignalMonitor(None)
+        raw = "18:22:05 [CHAT] {FFAA00}[Сервер] Вы были заморожены администратором Ivan\n"
+        self.assertEqual(mon.poll_bytes(raw.encode("cp1251"))[0], "freeze")
+        raw = "18:22:10 [CHAT] Администратор Ivan[42] начал наблюдение за вами\n".encode()
+        split = raw.index("А".encode()) + 1
+        self.assertIsNone(mon.poll_bytes(raw[:split]))
+        self.assertEqual(mon.poll_bytes(raw[split:])[0], "spec")
+
     def test_engine_monitor_polls_file(self) -> None:
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -257,7 +277,7 @@ class ReportTests(unittest.TestCase):
         data = tr.finish("admin_freeze", "тест", wall=1100.0)
         self.assertAlmostEqual(data["duration_s"], 100.0)
         self.assertAlmostEqual(data["moving_s"], 10.0)
-        self.assertAlmostEqual(data["idle_s"], 15.0)
+        self.assertAlmostEqual(data["idle_s"], 90.0)
         self.assertEqual(data["confirmed_mined"], 3)
         self.assertAlmostEqual(data["confirmed_per_hour"], 108.0)
         self.assertEqual(data["ore_types"], {"stone": 2, "metal": 1})

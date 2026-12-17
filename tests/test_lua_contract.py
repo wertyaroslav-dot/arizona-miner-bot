@@ -51,7 +51,7 @@ class LuaContractTests(unittest.TestCase):
 
     def test_confirmed_mining_vs_disappearance(self) -> None:
         s = self.src
-        self.assertIn("local confirmed = (lastMineKey == k) and ((nowClk - (lastMineT or -999)) < 8.0)", s)
+        self.assertIn("local confirmed = (lastRewardKey == k) and (nowClk - lastRewardT < 8.0)", s)
         self.assertIn("d.timer = confirmed and true or false", s)
         self.assertIn("if wasMined and realInterval > 30 and realInterval < 1200 then", s)
 
@@ -80,7 +80,8 @@ class LuaContractTests(unittest.TestCase):
         self.assertIn("setGameKeyState(1, 0); setGameKeyState(16, 0); setGameKeyState(2, 0); setGameKeyState(21, 0)", s)
         self.assertIn("ui.autoroute.v = false; ui.automine.v = false\n    cfg.adv.autoroute = false; cfg.main.automine = false", s)
         # снятие фриза не считается сигналом остановки
-        self.assertIn("ltA:find('снят') ~= nil", s)
+        self.assertIn("local admin = oreLib.adminNotice(notice)", s)
+        self.assertIn("text:find('размороз', 1, true)", s)
         # причина остановки отображается в HUD/статусе
         self.assertIn("Стоп: %s", s)
         self.assertIn("kv('stop_reason', oreLib.stop.reason)", s)

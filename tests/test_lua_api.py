@@ -184,10 +184,20 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(attempts, ["mine_on"])
 
     def test_legacy_fallback_when_script_old(self) -> None:
+        (self.d / "ai_status.txt").write_text("alive=1\n", encoding="utf-8")
         res = lua_api.send_command(self.d, "pause", timeout=0.2, retries=0, legacy_fallback=True)
         self.assertFalse(res["acked"])
         self.assertTrue(res["legacy"])
         self.assertIn("pause", (self.d / lua_api.LEGACY_CMD_FILE).read_text().splitlines())
+
+        self.assertFalse((self.d / lua_api.QUEUE_FILE).exists())
+
+    def test_queue_timeout_does_not_send_through_legacy(self) -> None:
+        (self.d / "ai_status.txt").write_text("alive=1\ncontract=2\n", encoding="utf-8")
+        res = lua_api.send_command(self.d, "pause", timeout=0, retries=0)
+        self.assertTrue(res["timeout"])
+        self.assertFalse(res["legacy"])
+        self.assertFalse((self.d / lua_api.LEGACY_CMD_FILE).exists())
 
     def test_ack_cp1251_decoded(self) -> None:
         (self.d / lua_api.ACK_DIR).mkdir(parents=True, exist_ok=True)

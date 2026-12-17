@@ -282,7 +282,8 @@ def cmd_report(args: argparse.Namespace) -> int:
     import json
     from .session import ORE_TYPE_KEYS
 
-    report_dir = resolve_path(cfg, "logs")
+    report_cfg = cfg.get("session_report") or {}
+    report_dir = resolve_path(cfg, report_cfg.get("dir", "logs"))
     if args.file:
         path = Path(args.file) if Path(args.file).is_absolute() else resolve_path(cfg, args.file)
     else:
@@ -300,6 +301,7 @@ def cmd_report(args: argparse.Namespace) -> int:
     print(f"  начало: {data.get('started_at')}  конец: {data.get('ended_at')}")
     print(f"  длительность: {data.get('duration_s')} с  (движение {data.get('moving_s')} с, простой {data.get('idle_s')} с)")
     print(f"  подтверждённая добыча: {data.get('confirmed_mined')} ({data.get('confirmed_per_hour')}/ч)")
+    print(f"  исчезновений без подтверждённой награды: {data.get('unverified_mined', 0)}")
     types = data.get("ore_types") or {}
     if types:
         print("  по типам: " + ", ".join(f"{k}: {v}" for k, v in types.items()))
@@ -310,13 +312,13 @@ def cmd_report(args: argparse.Namespace) -> int:
         out = Path(args.csv) if Path(args.csv).is_absolute() else resolve_path(cfg, args.csv)
         out.parent.mkdir(parents=True, exist_ok=True)
         import csv as _csv
-        header = ["started_at", "ended_at", "duration_s", "moving_s", "idle_s", "confirmed_mined",
+        header = ["started_at", "ended_at", "duration_s", "moving_s", "idle_s", "confirmed_mined", "unverified_mined",
                   "confirmed_per_hour", "end_reason", "end_detail", *[f"ore_{k}" for k in ORE_TYPE_KEYS]]
         with out.open("w", encoding="utf-8", newline="") as fh:
             w = _csv.writer(fh)
             w.writerow(header)
             w.writerow([data.get("started_at"), data.get("ended_at"), data.get("duration_s"), data.get("moving_s"),
-                        data.get("idle_s"), data.get("confirmed_mined"), data.get("confirmed_per_hour"),
+                        data.get("idle_s"), data.get("confirmed_mined"), data.get("unverified_mined", 0), data.get("confirmed_per_hour"),
                         data.get("end_reason"), data.get("end_detail"),
                         *[types.get(k, "") for k in ORE_TYPE_KEYS]])
         print(f"  CSV сохранён: {out}")

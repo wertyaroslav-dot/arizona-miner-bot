@@ -131,12 +131,6 @@ class BotEngine:
         self.profiles_dir = profiles_dir(cfg)
         self.active_profile_name: str = DEFAULT_PROFILE_NAME
         self.profile_display: str = "Текущий конфиг (по умолчанию)"
-        prof_name = cfg.get("profile") or ""
-        if isinstance(prof_name, str) and prof_name.strip():
-            ok, _msg = self.apply_mine_profile(prof_name.strip())
-            if not ok:
-                self.log.warning("профиль шахты %r не применён: %s", prof_name, _msg)
-
         self.command_bindings = self._parse_command_bindings(cfg)
         self._cmd_listener: IngameCommandListener | None = None
 
@@ -154,6 +148,15 @@ class BotEngine:
         self._warn_times: dict[str, float] = {}
         self._error_times: dict[str, float] = {}
         self.on_change: Callable[[], None] | None = None
+        self.input.can_send = lambda: (
+            not self._stop_event.is_set() and not self.paused
+            and (not self.only_foreground or self._game_in_focus())
+        )
+        prof_name = cfg.get("profile") or ""
+        if isinstance(prof_name, str) and prof_name.strip():
+            ok, message = self.apply_mine_profile(prof_name.strip())
+            if not ok:
+                self.log.warning("профиль шахты %r не применён: %s", prof_name, message)
 
     # ---------- конфигурация команд ----------
     def _parse_command_bindings(self, cfg: dict) -> dict[str, str]:
@@ -306,9 +309,8 @@ class BotEngine:
 
     def _task_coords(self):
         miner = self._miner_task()
-        if miner is not None and hasattr(miner, "target_pos"):
-            return None
-        return None
+        pos = getattr(miner, "_last_player_pos", None)
+        return (pos.x, pos.y, pos.z) if pos is not None else None
 
     def notify_admin_signal(self, kind: str, text: str = "") -> None:
         """Официальное уведомление: фриз администратором ('freeze') или наблюдение ('spec')."""
@@ -333,7 +335,8 @@ class BotEngine:
         lim = self.session.limits
         if not lim.enabled or self._stop_event.is_set():
             return
-        if lim.max_duration_min > 0 and self.session.active and self.session.duration_s >= lim.max_duration_min * 60.0:
+        if (lim.max_duration_min > 0 and self.session.active and self.session.started_at is not None
+                and now - self.session.started_at >= lim.max_duration_min * 60.0):
             self.request_stop(STOP_LIMIT_TIME, f"{lim.max_duration_min:g} мин")
         elif lim.max_confirmed > 0 and self.session.confirmed_mined >= lim.max_confirmed:
             self.request_stop(STOP_LIMIT_MINED, f"{self.session.confirmed_mined} ≥ {lim.max_confirmed} ед.")
@@ -479,6 +482,8 @@ class BotEngine:
         return out
 
     def apply_mine_profile(self, name: str) -> tuple[bool, str]:
+        if self.running:
+            return False, "остановите сессию перед сменой профиля"
         try:
             prof = load_named_profile(self.cfg, name or DEFAULT_PROFILE_NAME)
         except ConfigError as exc:
@@ -656,8 +661,12 @@ class BotEngine:
                         self.notify_admin_signal(signal[0], signal[1])
                         if self._stop_event.is_set():
                             break
+                self._check_limits(ctx.now)
+                if self._stop_event.is_set():
+                    break
                 if self.manual_paused or ctx.tasks_paused():
                     self._suspend("manual_pause" if self.manual_paused else "auto_pause")
+                    self.session.tick(ctx.now, moving=False)
                     time.sleep(0.02 if self.manual_paused else 0.05)
                     continue
                 if ctx.now < next_frame:
@@ -671,7 +680,13 @@ class BotEngine:
                 if got is not None:
                     frame, (left, top, width, height) = got
                     origin = (left, top)
-                foreground = bool(frame is not None and self.capture.is_foreground())
+                foreground = self._game_in_focus()
+                if self.only_foreground and not foreground:
+                    self._suspend("minimized" if frame is None else "focus")
+                    self.input.release_all()
+                    self.session.tick(ctx.now, moving=False)
+                    time.sleep(0.05)
+                    continue
                 screen_ok = frame is not None and (foreground or not self.only_foreground)
 
                 if self.chat_input_active:
@@ -700,10 +715,9 @@ class BotEngine:
                 ctx.size = (width, height)
                 ctx.is_foreground = foreground
                 ctx.chat_input_active = self.chat_input_active
-                self._check_limits(ctx.now)
-                if self._stop_event.is_set():
-                    break
                 for slot in list(self.slots):
+                    if self._stop_event.is_set() or self.paused:
+                        break
                     if not slot.enabled or slot.task is None:
                         continue
                     if self._screen_blocked and not getattr(slot.task, "memory_only", False):

@@ -240,7 +240,7 @@ class GtaMemory:
             Vec3(direction[0] / length, direction[1] / length, direction[2] / length),
         )
 
-    def _scan_pool(self, pool_addr: int, stride: int, model_filter: int | None) -> list[tuple[Vec3, int, int]]:
+    def _scan_pool(self, pool_addr: int, stride: int, model_filter: set[int] | None) -> list[tuple[Vec3, int, int]]:
         pool_ptr = self.pm.u32(pool_addr)
         if not pool_ptr:
             raise MemoryReadError(f"пул 0x{pool_addr:X}: нулевой указатель (игра ещё не загружена?)")
@@ -266,13 +266,17 @@ class GtaMemory:
                 continue
             off = i * stride
             model = unpack_model(block, off + OFF_MODEL_INDEX)[0]
-            if model_filter is not None and model != model_filter:
+            if model_filter is not None and model not in model_filter:
                 continue
             matrix = unpack_ptr(block, off + OFF_MATRIX_PTR)[0]
             if not matrix:
                 continue
             pos = self._matrix_pos(matrix)
-            if pos is None or (pos.x == 0.0 and pos.y == 0.0):
+            if pos is None:
+                if model_filter is not None:
+                    raise MemoryReadError("координаты объекта руды не прочитаны")
+                continue
+            if pos.x == 0.0 and pos.y == 0.0:
                 continue
             out.append((pos, int(model), p_objects + off))
         return out
@@ -284,7 +288,7 @@ class GtaMemory:
     def ores(self, models: tuple[int, ...] = (ORE_MODEL,)) -> list[Vec3]:
         """Позиции видимых (заспавненных) объектов руды указанных моделей (по умолчанию 3930)."""
         wanted = set(models)
-        return [pos for pos, model, _ptr in self._scan_pool(ADDR_OBJECT_POOL, OBJ_STRIDE, None) if model in wanted]
+        return [pos for pos, model, _ptr in self._scan_pool(ADDR_OBJECT_POOL, OBJ_STRIDE, wanted)]
 
     def peds(self) -> list[Vec3]:
         """Позиции всех видимых педов (игроки, NPC) — для проверки занятости руды."""
