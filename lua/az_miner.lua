@@ -1,6 +1,6 @@
 script_name('Arizona Miner')
 script_authors('ownedflow / adapted for python-bot project')
-script_version('2.9-lua')
+script_version('2.9.1-lua')
 local imgui    = require 'imgui'
 local encoding = require 'encoding'
 local inicfg   = require 'inicfg'
@@ -1635,8 +1635,8 @@ oreLib.adminStop = function(code, text)
     local label = (code == 'admin_freeze') and 'заморозка администратором' or 'наблюдение администратора (спек)'
     sampAddChatMessage(u8:decode(u8'{FF4444}[Miner] Остановка: ') .. label .. u8:decode(u8'. Сессия завершена. /mine - запустить вручную.'), -1)
 end
-function main()
-    while not isSampAvailable() do wait(0) end
+-- Keep each startup phase below the LuaJIT closure upvalue limit.
+function oreLib.initialize()
     font      = renderCreateFont('Arial', 10, 5)
     fontSmall = renderCreateFont('Arial', 9, 5)
     sampRegisterChatCommand('miner', function() ui.window.v = not ui.window.v; imgui.ShowCursor = ui.window.v end)
@@ -1744,6 +1744,9 @@ function main()
             if sz > 3 * 1024 * 1024 then os.remove(logPath) end
         end
     end
+end
+
+function oreLib.startScanning()
     -- Background DB thread
     lua_thread.create(function()
         local nearTrack = {}
@@ -1941,6 +1944,9 @@ function main()
             end
         end
     end)
+end
+
+function oreLib.startNavigation()
     -- Auto-Route Thread (HYBRID: follow patrol route + detour to ready ores; raycast "eyes")
     lua_thread.create(function()
         local DETOUR_RADIUS = 85.0   -- divert to a ready ore within this range of us
@@ -2562,6 +2568,9 @@ function main()
             if not ok then oreLib.log('[EXTRA-ERR] ' .. tostring(err)) end
         end
     end)
+end
+
+function oreLib.startServices()
     -- Route recorder: samples the path while recording is on
     lua_thread.create(function()
         while true do
@@ -2862,6 +2871,9 @@ function main()
             end
         end
     end)
+end
+
+function oreLib.render()
     -- Main Render Loop
     local R_CELLS    = ceil(150 / GRID_CELL)  -- grid radius covering the 150m draw range
     local statsTxt   = ''
@@ -2987,6 +2999,16 @@ function main()
             end
         end
     end
+end
+
+function main()
+    while not isSampAvailable() do wait(0) end
+    oreLib.initialize()
+    oreLib.startScanning()
+    oreLib.startNavigation()
+    oreLib.startServices()
+    print('Arizona Miner: Loaded successfully (/miner, /mine)')
+    oreLib.render()
 end
 function hook.onSetObjectMaterial(objectId, data)
     if data and data.textureName then
