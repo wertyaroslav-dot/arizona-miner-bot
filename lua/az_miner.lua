@@ -849,6 +849,46 @@ function oreLib.playerUnsteady()
         or isCharPlayingAnim(PLAYER_PED, 'KO_skid_back')
 end
 
+-- Sample the centre and both sides of the player's path. A hit far ahead
+-- is insufficient: there can be a gap between the player and that point.
+function oreLib.groundCorridor(x, y, z, dx, dy, distance)
+    if distance <= 0 or dx * dx + dy * dy < 0.001 then return false end
+    local samples = math.max(1, math.ceil(distance / 0.65))
+    for step = 1, samples do
+        local ahead = distance * step / samples
+        local cx, cy = x + dx * ahead, y + dy * ahead
+        for offset = -1, 1 do
+            local sx, sy = cx - dy * offset * 0.33, cy + dx * offset * 0.33
+            local ok, hit = pcall(processLineOfSight, sx, sy, z + 0.6, sx, sy, z - 1.8,
+                true, false, false, true, false, false, false, false)
+            if not ok or not hit then return false end
+        end
+    end
+    return true
+end
+
+function oreLib.cameraStepSafe(key, distance)
+    local x, y, z = getCharCoordinates(PLAYER_PED)
+    local cx, cy = getActiveCameraCoordinates()
+    local tx, ty = getActiveCameraPointAt()
+    local dx, dy = tx - cx, ty - cy
+    local length = sqrt(dx * dx + dy * dy)
+    if length < 0.01 then return false end
+    dx, dy = dx / length, dy / length
+    if key == 's' then dx, dy = -dx, -dy
+    elseif key == 'a' then dx, dy = -dy, dx
+    elseif key == 'd' then dx, dy = dy, -dx end
+    return oreLib.groundCorridor(x, y, z, dx, dy, distance)
+end
+
+function oreLib.noteEdge(x, y, z, context)
+    local now = osclock()
+    if oreLib.lastEdgeAt and now - oreLib.lastEdgeAt < 3 then return end
+    oreLib.lastEdgeAt = now
+    oreLib.log(sfmt('[EDGE] направление вне безопасной поверхности (%s) X=%.2f Y=%.2f Z=%.2f',
+        context, x, y, z))
+end
+
 local function freshOreScan()
     return oreLib.scan.ok and oreLib.scan.lastOkAt > 0 and osclock() - oreLib.scan.lastOkAt < 2.0
 end
@@ -1951,6 +1991,14 @@ function main()
             movingForward = false
             setGameKeyState(1, 0); setGameKeyState(16, 0); setGameKeyState(2, 0)
         end
+        local function recoverSideways(side)
+            stopMoving()
+            local key = side < 0 and 'a' or 'd'
+            if not canNavigate() or not oreLib.cameraStepSafe(key, 1.5) then return end
+            setGameKeyState(2, side)
+            wait(250)
+            setGameKeyState(2, 0)
+        end
         local function releaseCam()
             if not camActive then return end
             stopMoving(); pcall(restoreCamera); camActive = false
@@ -1967,8 +2015,13 @@ function main()
         -- Обход препятствий: если впереди стена/объект/машина — ищем свободный угол
         -- (с «памятью» стороны объезда, чтобы не дёргаться влево-вправо).
         local avoidSign, avoidUntil = 1, 0
-        local function chooseHeading(cx, cy, cz, dx, dy, withObjects)
-            if rayClearAhead(cx, cy, cz, dx, dy, PROBE, withObjects) then return dx, dy end
+        local function chooseHeading(cx, cy, cz, dx, dy, withObjects, distance, context)
+            local groundDistance = mmin(1.4, distance)
+            if oreLib.groundCorridor(cx, cy, cz, dx, dy, groundDistance) then
+                if rayClearAhead(cx, cy, cz, dx, dy, PROBE, withObjects) then return dx, dy end
+            else
+                oreLib.noteEdge(cx, cy, cz, context)
+            end
             local nowT = osclock()
             if nowT > avoidUntil then avoidSign = (math.random() < 0.5) and 1 or -1 end
             local angles = { 24, 48, 72, 96, 120, 145 }
@@ -1976,7 +2029,8 @@ function main()
                 local r  = math.rad(mag * avoidSign)
                 local rx = dx * math.cos(r) - dy * math.sin(r)
                 local ry = dx * math.sin(r) + dy * math.cos(r)
-                if rayClearAhead(cx, cy, cz, rx, ry, PROBE, withObjects) then
+                if rayClearAhead(cx, cy, cz, rx, ry, PROBE, withObjects)
+                    and oreLib.groundCorridor(cx, cy, cz, rx, ry, groundDistance) then
                     avoidSign = (avoidSign >= 0) and 1 or -1
                     avoidUntil = nowT + 0.9
                     return rx, ry
@@ -1986,7 +2040,8 @@ function main()
                 local r  = math.rad(-mag * avoidSign)
                 local rx = dx * math.cos(r) - dy * math.sin(r)
                 local ry = dx * math.sin(r) + dy * math.cos(r)
-                if rayClearAhead(cx, cy, cz, rx, ry, PROBE, withObjects) then
+                if rayClearAhead(cx, cy, cz, rx, ry, PROBE, withObjects)
+                    and oreLib.groundCorridor(cx, cy, cz, rx, ry, groundDistance) then
                     avoidSign = -avoidSign
                     avoidUntil = nowT + 0.9
                     return rx, ry
@@ -1994,7 +2049,7 @@ function main()
             end
             return nil
         end
-        local function steerAndMove(cx, cy, cz, vx, vy, distance, allowSprint)
+        local function steerAndMove(cx, cy, cz, vx, vy, distance, allowSprint, context)
             if not vx or not vy or abs(vx) + abs(vy) < 0.001 then
                 stopMoving()
                 return 'blocked'
@@ -2006,17 +2061,26 @@ function main()
                 stopMoving()
                 return 'turning'
             end
-            local probe = mmin(2.4, distance)
-            local ax, ay = cx + vx * probe, cy + vy * probe
-            local ok, ground = pcall(processLineOfSight, ax, ay, cz + 0.7, ax, ay, cz - 2.5,
-                true, false, false, true, false, false, false, false)
-            if not ok or not ground then
+            -- The camera can still be turning. Check the actual heading before W.
+            if not oreLib.cameraStepSafe('w', mmin(1.4, distance)) then
                 stopMoving()
+                if adiff > 5 then return 'turning' end
+                oreLib.noteEdge(cx, cy, cz, context)
                 return 'blocked'
             end
+            local mx, my = getCharVelocity(PLAYER_PED)
+            local velocity = sqrt(mx * mx + my * my)
+            if velocity > 0.08 and (mx * vx + my * vy) / velocity < 0.90
+                and not oreLib.groundCorridor(cx, cy, cz, mx / velocity, my / velocity, 1.2) then
+                stopMoving()
+                oreLib.noteEdge(cx, cy, cz, context)
+                return 'blocked'
+            end
+            local sprint = allowSprint and distance > 6 and adiff < 18
+                and oreLib.cameraStepSafe('w', 3.2)
             movingForward = true
-            setGameKeyState(1, distance < 3.5 and -128 or -255)
-            setGameKeyState(16, (allowSprint and distance > 6 and adiff < 18) and 1 or 0)
+            setGameKeyState(1, sprint and -255 or -128)
+            setGameKeyState(16, sprint and 1 or 0)
             return 'moving'
         end
         local function nearbyReadyOreKey(px, py, pz)
@@ -2073,8 +2137,8 @@ function main()
                 local dx, dy = tx - cx, ty - cy
                 local dl = sqrt(dx * dx + dy * dy)
                 if dl > 0 then dx, dy = dx / dl, dy / dl end
-                local vx, vy = chooseHeading(cx, cy, cz, dx, dy, dd > 6.0)
-                local movement = steerAndMove(cx, cy, cz, vx, vy, dd, dd > 6.0)
+                local vx, vy = chooseHeading(cx, cy, cz, dx, dy, dd > 6.0, dd, 'ore')
+                local movement = steerAndMove(cx, cy, cz, vx, vy, dd, dd > 6.0, 'ore')
                 if movement == 'blocked' then stopMoving(); return 'stuck' end
                 if movement == 'turning' then
                     lastDist, lastCheck = dd, osclock()
@@ -2084,11 +2148,7 @@ function main()
                     if progress < STUCK_MIN_MOVE then
                         bounces = bounces + 1
                         if bounces >= MAX_BOUNCE then stopMoving(); return 'stuck' end
-                        stopMoving()
-                        setVirtualKeyDown(0x20, true); wait(60); setVirtualKeyDown(0x20, false)  -- hop
-                        if not canNavigate() then stopMoving(); return 'abort' end
-                        setGameKeyState(2, (bounces % 2 == 0) and -128 or 128)
-                        wait(300); setGameKeyState(2, 0)
+                        recoverSideways((bounces % 2 == 0) and -128 or 128)
                         avoidSign = -avoidSign
                     else
                         bounces = 0
@@ -2109,32 +2169,17 @@ function main()
             if st == 'stuck' or st == 'timeout' then routeBanned[tgtKey] = osclock() + BAN_TIME end
             return st == 'arrived'
         end
-        -- Если ALT нажат, а добыча не пошла (нет анимации BOMBER_plant) дольше 4 с:
-        -- отойти на несколько шагов назад (S) и вернуться к руде (W), затем снова жать ALT.
         local function stepBackAndReturn(tgtKey)
             local d = oreDB[tgtKey]
-            setGameKeyState(21, 0)
-            setVirtualKeyDown(18, false)
             stopMoving()
-            if not canNavigate() or not freshOreScan() then return end
-            setVirtualKeyDown(0x53, true)           -- S: шаг назад от руды
-            wait(420 + math.random(0, 100))
-            setVirtualKeyDown(0x53, false)
-            wait(120)
-            if d and canNavigate() and freshOreScan() then
-                setVirtualKeyDown(0x57, true)       -- W: обратно к руде
-                wait(440 + math.random(0, 100))
-                setVirtualKeyDown(0x57, false)
-                wait(120)
-                for i = 1, 2 do                      -- доводка, если всё ещё далеко
-                    local px, py, pz = getCharCoordinates(PLAYER_PED)
-                    if not canNavigate() or not freshOreScan() then break end
-                    if getDist(px, py, pz, d.x, d.y, d.z) > 1.8 then
-                        setVirtualKeyDown(0x57, true); wait(130); setVirtualKeyDown(0x57, false); wait(90)
-                    end
-                end
+            if not d or not canNavigate() or not freshOreScan() then return end
+            if not oreLib.cameraStepSafe('s', 1.8) then return end
+            setGameKeyState(1, 128)
+            wait(250)
+            setGameKeyState(1, 0)
+            if canNavigate() and freshOreScan() and d.active then
+                runToCoord(d.x, d.y, d.z, 1.0, false, true, tgtKey)
             end
-            stopMoving()
         end
         local mineDurEst = 0
         local function mineAt(tgtKey, td, attempt)
@@ -2343,8 +2388,9 @@ function main()
                 if waiting then
                     stopMoving()
                 else
-                    local vx, vy = chooseHeading(cx, cy, cz, dx, dy, true)
-                    movement = steerAndMove(cx, cy, cz, vx, vy, dl, true)
+                    local context = 'route ' .. routeIdx
+                    local vx, vy = chooseHeading(cx, cy, cz, dx, dy, true, dl, context)
+                    movement = steerAndMove(cx, cy, cz, vx, vy, dl, true, context)
                 end
                 if movement == 'turning' then idxTimer = osclock() end
                 -- stuck detection by actual player movement
@@ -2353,10 +2399,7 @@ function main()
                 elseif (osclock() - lastCheck) >= STUCK_CHECK then
                     if getDist(cx, cy, 0, lpx, lpy, 0) < STUCK_MIN_MOVE then
                         bounces = bounces + 1
-                        stopMoving()
-                        setVirtualKeyDown(0x20, true); wait(60); setVirtualKeyDown(0x20, false)   -- hop
-                        if not canNavigate() then stopMoving(); return 'abort' end
-                        setGameKeyState(2, (bounces % 2 == 0) and -128 or 128); wait(250); setGameKeyState(2, 0)
+                        recoverSideways((bounces % 2 == 0) and -128 or 128)
                         if bounces >= MAX_BOUNCE then
                             if plan then forecastBlocked[plan.key] = ostime() + 45 end
                             plan = nil
@@ -2426,7 +2469,8 @@ function main()
                 local vx, vy, vz = getCharVelocity(PLAYER_PED)
                 local spd = sqrt(vx * vx + vy * vy)
                 if ui.autohop.v and spd > 2.0 and (osclock() - lastJump) > (0.22 + math.random() * 0.16)
-                   and not isCharPlayingAnim(PLAYER_PED, 'BOMBER_plant') then
+                   and not isCharPlayingAnim(PLAYER_PED, 'BOMBER_plant')
+                   and oreLib.groundCorridor(px, py, pz, vx / spd, vy / spd, 4.0) then
                     setVirtualKeyDown(0x20, true)
                     wait(45)
                     setVirtualKeyDown(0x20, false)
@@ -2437,11 +2481,15 @@ function main()
                         anchorX, anchorY, anchorZ, idleSince = px, py, pz, osclock()
                     elseif getDist(px, py, pz, anchorX, anchorY, anchorZ) > 1.2 then
                         anchorX, anchorY, anchorZ, idleSince = px, py, pz, osclock()
-                    elseif (osclock() - idleSince) > 25.0 and not isCharPlayingAnim(PLAYER_PED, 'BOMBER_plant') then
+                    elseif (osclock() - idleSince) > 25.0 and not isCharPlayingAnim(PLAYER_PED, 'BOMBER_plant')
+                        and oreLib.cameraStepSafe('d', 1.0) then
                         -- микро-шаг вбок и обратно: персонаж остаётся на месте, активность для анти-AFK идёт
                         setGameKeyState(2, 96)
                         wait(110)
-                        if ui.bot_paused or oreLib.stop.reason then setGameKeyState(2, 0); return end
+                        if ui.bot_paused or oreLib.stop.reason or not oreLib.cameraStepSafe('a', 1.0) then
+                            setGameKeyState(2, 0)
+                            return
+                        end
                         setGameKeyState(2, -96)
                         wait(110)
                         setGameKeyState(2, 0)
