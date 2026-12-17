@@ -72,42 +72,28 @@ class MemoryOnlyEngineTests(unittest.TestCase):
         th.join(timeout=5.0)
         self.assertFalse(th.is_alive())
 
-    def test_miner_reads_memory_when_window_minimized(self) -> None:
+    def test_no_input_when_window_minimized(self) -> None:
         self.cap.foreground = False
-        with mock.patch.object(self.cap, "grab", return_value=None):  # окно свёрнуто/не найдено
+        with mock.patch.object(self.cap, "grab", return_value=None):
             th = self._run()
             try:
-                self.assertTrue(_wait_until(lambda: self.engine.input.is_held("w")),
-                                "miner должен идти к руде по памяти даже без кадра (окно свёрнуто)")
-                self.assertIsNotNone(self.miner._target)
-                self.assertEqual(self.miner.decision_state(), "approach")
-                # экранная задача при этом на паузе и не обновляется
-                self.assertIn("minimized", self.screen.paused)
-                self.assertEqual(self.screen.updates, 0, "экранная задача не должна работать без кадра")
-                self.assertIsNotNone(self.mem.ores_calls and True)
+                self.assertTrue(_wait_until(lambda: self.engine.suspended_reason == "minimized"))
+                self.assertFalse(self.engine.input.is_held("w"))
+                self.assertIsNone(self.miner._target)
             finally:
                 self._stop(th)
 
-    def test_focus_loss_pauses_screen_tasks_only(self) -> None:
-        self.cap.foreground = False  # кадр есть, но окно не в фокусе
+    def test_focus_loss_releases_miner_and_screen_tasks(self) -> None:
         th = self._run()
         try:
-            self.assertTrue(_wait_until(lambda: self.engine.input.is_held("w")),
-                            "miner работает по памяти и без фокуса окна")
-            self.assertTrue(_wait_until(lambda: "focus" in self.screen.paused))
-            self.assertEqual(self.screen.updates, 0)
-            self.assertEqual(self.engine.suspended_reason, None, "глобальной паузы нет")
-            # возвращаем фокус — экранная задача продолжает работу, on_resume вызван один раз
+            self.assertTrue(_wait_until(lambda: self.engine.input.is_held("w")))
+            self.cap.foreground = False
+            self.assertTrue(_wait_until(lambda: self.engine.suspended_reason == "focus"))
+            self.assertTrue(_wait_until(lambda: not self.engine.input.is_held("w")))
+            self.assertIn("focus", self.screen.paused)
             self.cap.foreground = True
-            self.assertTrue(_wait_until(lambda: self.screen.updates > 0))
-            self.assertEqual(self.screen.resumed, ["focus"])
-            # сворачиваем окно — снова пауза только экранной задачи, miner продолжает
-            self.cap.foreground = True
-            with mock.patch.object(self.cap, "grab", return_value=None):
-                self.assertTrue(_wait_until(lambda: "minimized" in self.screen.paused))
-                calls_before = self.mem.ores_calls
-                self.assertTrue(_wait_until(lambda: self.mem.ores_calls > calls_before),
-                                "miner продолжает сканировать память при свёрнутом окне")
+            self.assertTrue(_wait_until(lambda: self.engine.input.is_held("w")))
+            self.assertIn("focus", self.screen.resumed)
         finally:
             self._stop(th)
 

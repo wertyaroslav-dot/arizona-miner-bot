@@ -100,7 +100,7 @@ class RecordingReplayTests(unittest.TestCase):
         reasons = "\n".join(f"{e['kind']}: {e['reason']} {e.get('detail', '')}" for e in report.events)
         self.assertIn("не удалось прочитать пул объектов", reasons)
         self.assertIn("чтение пула восстановлено", reasons)
-        self.assertIn("подтверждённая добыча", reasons)
+        self.assertIn("руда исчезла без подтверждения награды", reasons)
         # на шаге ошибки чтения W должна быть отпущена (действие в записи)
         stale_steps = [s for s in steps if s.get("state") == "stale"]
         self.assertTrue(stale_steps)

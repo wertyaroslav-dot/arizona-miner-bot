@@ -51,7 +51,7 @@ class LuaContractTests(unittest.TestCase):
 
     def test_confirmed_mining_vs_disappearance(self) -> None:
         s = self.src
-        self.assertIn("local confirmed = (lastMineKey == k) and ((nowClk - (lastMineT or -999)) < 8.0)", s)
+        self.assertIn("local confirmed = (lastRewardKey == k) and (nowClk - lastRewardT < 8.0)", s)
         self.assertIn("d.timer = confirmed and true or false", s)
         self.assertIn("if wasMined and realInterval > 30 and realInterval < 1200 then", s)
 

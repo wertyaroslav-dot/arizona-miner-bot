@@ -84,7 +84,8 @@ class ScanErrorTests(unittest.TestCase):
         self.assertEqual(task.cycles, 0, "после одного свежего скана ещё не подтверждено (нужно 2)")
         self._tick(ctx, task, 4.0)
         self.assertEqual(task.cycles, 1, "подтверждённая добыча после confirm_scans свежих сканов")
-        self.assertEqual(session.confirmed_mined, 1)
+        self.assertEqual(session.confirmed_mined, 0)
+        self.assertEqual(session.unverified_mined, 1)
         self.assertTrue(any(e.kind == "mined" for e in journal.events))
 
     def test_scan_error_does_not_start_respawn_timer_in_lua_logic_contract(self) -> None:

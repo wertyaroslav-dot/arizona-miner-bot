@@ -48,6 +48,7 @@ class InputController:
         self.failsafe = failsafe
         self._log = logger or logging.getLogger("bot.input")
         self._held: set[str] = set()
+        self.can_send = lambda: True
         pydirectinput.PAUSE = 0.02
         pydirectinput.FAILSAFE = failsafe
 
@@ -71,6 +72,8 @@ class InputController:
 
     def key_down(self, key: str) -> None:
         key = self._norm(key)
+        if not self.can_send():
+            return
         self._report(f"зажать {key!r}")
         self._held.add(key)
         if self.dry_run:
@@ -79,58 +82,55 @@ class InputController:
 
     def key_up(self, key: str) -> None:
         key = self._norm(key)
-        if key not in self._held and not self.dry_run:
-            # всё равно отправляем key_up: клавиша могла остаться зажатой с прошлого запуска/сбоя
-            pass
-        self._held.discard(key)
         self._report(f"отпустить {key!r}")
-        if self.dry_run:
-            return
-        pydirectinput.keyUp(key)
+        if not self.dry_run:
+            pydirectinput.keyUp(key)
+        self._held.discard(key)
 
     def release_all(self) -> list[str]:
         """Отпускает все клавиши, зажатые ботом, и сбрасывает флаги удержания."""
-        released = sorted(self._held)
-        self._held.clear()
-        for key in released:
-            self._report(f"отпустить {key!r} (сброс удержания)")
-            if not self.dry_run:
-                try:
-                    pydirectinput.keyUp(key)
-                except Exception:
-                    self._log.exception("не удалось отпустить клавишу %r", key)
+        released = []
+        for key in sorted(self._held):
+            try:
+                self.key_up(key)
+            except Exception:
+                self._log.exception("не удалось отпустить клавишу %r", key)
+            else:
+                released.append(key)
         return released
 
     def key(self, key: str, hold: float = 0.05) -> None:
         key = self._norm(key)
         self._report(f"клавиша {key!r}")
-        if self.dry_run:
+        if self.dry_run or not self.can_send():
             return
-        pydirectinput.keyDown(key)
+        self.key_down(key)
         try:
             time.sleep(max(0.01, hold))
         finally:
-            pydirectinput.keyUp(key)
+            if self.is_held(key):
+                self.key_up(key)
 
     def mouse_rel(self, dx: float, dy: float) -> None:
         if abs(dx) < 0.5 and abs(dy) < 0.5:
             return
         self._log.debug("мышь относительно (%.1f, %.1f)", dx, dy)
-        if self.dry_run:
+        if self.dry_run or not self.can_send():
             return
         pydirectinput.moveRel(int(round(dx)), int(round(dy)), relative=True)
 
     def click(self, x: int, y: int, button: str = "left") -> None:
         self._report(f"клик {button} в ({x}, {y})")
-        if self.dry_run:
+        if self.dry_run or not self.can_send():
             return
         pydirectinput.click(x, y, button=_BUTTONS.get(button, "left"))
 
     def mouse_jitter(self, dx: int = 2, dy: int = 1) -> None:
         self._report(f"сдвиг мыши на ({dx}, {dy}) и обратно")
-        if self.dry_run:
+        if self.dry_run or not self.can_send():
             return
         x, y = pydirectinput.position()
         pydirectinput.moveTo(x + dx, y + dy)
         time.sleep(0.03)
-        pydirectinput.moveTo(x, y)
+        if self.can_send():
+            pydirectinput.moveTo(x, y)

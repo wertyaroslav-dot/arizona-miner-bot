@@ -55,6 +55,13 @@ class RouteEditorTests(unittest.TestCase):
         self.assertEqual(len(issues.edge_lengths), 3)
         self.assertAlmostEqual(issues.edge_dz[2], 10.0)
 
+    def test_editor_checks_loop_closure(self) -> None:
+        pts = [Vec3(i * 5, 0, 0) for i in range(5)]
+        self.assertEqual(find_issues(pts).long_edges, set())
+        issues = find_issues(pts, loop=True)
+        self.assertEqual(issues.long_edges, {4})
+        self.assertEqual(issues.edge_lengths[-1], 20)
+
     def test_move_delete_shift_and_min_points(self) -> None:
         doc = RouteDoc([Vec3(0, 0, 0), Vec3(5, 0, 0), Vec3(10, 0, 0)], name="t")
         doc.move_point(1, 6.0, None, -2.0)

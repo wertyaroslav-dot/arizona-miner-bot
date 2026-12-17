@@ -227,6 +227,12 @@ def send_command(
         result["timeout"] = True
         result["result"] = "пустая команда"
         return result
+    status = classify_status(d)
+    advertised = status["data"].get("contract")
+    if legacy_fallback and status["state"] == "ok" and advertised in (None, "1"):
+        send_legacy_commands(d, [command])
+        result.update(legacy=True, result="скрипт использует старый ai_cmd.txt; подтверждение недоступно")
+        return result
     (d / ACK_DIR).mkdir(parents=True, exist_ok=True)  # каталог подтверждений должен существовать до отправки
     append_queue_line(d, line)
     deadline = time.monotonic() + timeout
@@ -248,15 +254,6 @@ def send_command(
                 continue
             result["timeout"] = True
             result["result"] = "нет подтверждения (тайм-аут)"
-            if legacy_fallback:
-                # старый скрипт без очереди: дублируем в ai_cmd.txt (без подтверждения)
-                try:
-                    with (d / LEGACY_CMD_FILE).open("a", encoding="utf-8", newline="\n") as fh:
-                        fh.write(command + "\n")
-                    result["legacy"] = True
-                    result["result"] = "нет подтверждения (тайм-аут); продублировано в старый ai_cmd.txt"
-                except OSError:
-                    pass
             return result
         time.sleep(poll)
     result["acked"] = True

@@ -90,9 +90,11 @@ class SessionTracker:
     started_at: float | None = None  # time.monotonic()
     started_wall: float | None = None  # time.time()
     ended_wall: float | None = None
+    ended_at: float | None = None
     moving_s: float = 0.0
     idle_s: float = 0.0
     confirmed_mined: int = 0
+    unverified_mined: int = 0
     ore_types: dict[str, int] = field(default_factory=dict)
     ore_types_note: str = ""
     consecutive_failures: int = 0
@@ -105,9 +107,11 @@ class SessionTracker:
         self.started_at = now
         self.started_wall = time.time() if wall is None else wall
         self.ended_wall = None
+        self.ended_at = None
         self.moving_s = 0.0
         self.idle_s = 0.0
         self.confirmed_mined = 0
+        self.unverified_mined = 0
         self.ore_types = {}
         self.consecutive_failures = 0
         self.max_consecutive_failures_seen = 0
@@ -146,11 +150,13 @@ class SessionTracker:
 
     def finish(self, reason: str, detail: str = "", now: float | None = None, wall: float | None = None) -> dict[str, Any]:
         if self.ended_wall is None:
+            if now is None and wall is not None and self.started_at is not None and self.started_wall is not None:
+                now = self.started_at + max(0.0, wall - self.started_wall)
+            self.ended_at = time.monotonic() if now is None else now
+            self.tick(self.ended_at, moving=False)
             self.ended_wall = time.time() if wall is None else wall
             self.end_reason = reason
             self.end_detail = detail
-            if now is not None and self._last_tick is not None:
-                self.tick(now, moving=False)
         elif not self.end_reason:
             self.end_reason = reason
             self.end_detail = detail
@@ -158,10 +164,10 @@ class SessionTracker:
 
     @property
     def duration_s(self) -> float:
-        if self.started_wall is None:
+        if self.started_at is None:
             return 0.0
-        end = self.ended_wall if self.ended_wall is not None else time.time()
-        return max(0.0, end - self.started_wall)
+        end = self.ended_at if self.ended_at is not None else time.monotonic()
+        return max(0.0, end - self.started_at)
 
     def to_dict(self) -> dict[str, Any]:
         duration = self.duration_s
@@ -174,6 +180,7 @@ class SessionTracker:
             "moving_s": round(self.moving_s, 2),
             "idle_s": round(self.idle_s, 2),
             "confirmed_mined": self.confirmed_mined,
+            "unverified_mined": self.unverified_mined,
             "confirmed_per_hour": round(per_hour, 1),
             "ore_types": dict(self.ore_types),
             "ore_types_note": self.ore_types_note,
@@ -194,7 +201,7 @@ class SessionTracker:
         data = self.to_dict()
         header = [
             "started_at", "ended_at", "duration_s", "moving_s", "idle_s",
-            "confirmed_mined", "confirmed_per_hour", "end_reason", "end_detail",
+            "confirmed_mined", "unverified_mined", "confirmed_per_hour", "end_reason", "end_detail",
             *[f"ore_{k}" for k in ORE_TYPE_KEYS],
         ]
         with path.open("w", encoding="utf-8", newline="") as fh:
@@ -202,7 +209,7 @@ class SessionTracker:
             writer.writerow(header)
             writer.writerow([
                 data["started_at"], data["ended_at"], data["duration_s"], data["moving_s"], data["idle_s"],
-                data["confirmed_mined"], data["confirmed_per_hour"], data["end_reason"], data["end_detail"],
+                data["confirmed_mined"], data["unverified_mined"], data["confirmed_per_hour"], data["end_reason"], data["end_detail"],
                 *[data["ore_types"].get(k, "") for k in ORE_TYPE_KEYS],
             ])
         return path

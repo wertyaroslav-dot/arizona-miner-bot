@@ -244,6 +244,8 @@ class BotMenu:
                 self.log.warning("не удалось загрузить маршрут %s: %s", path, exc)
 
     def load_route(self, doc: RouteDoc) -> None:
+        miner_cfg = self.cfg.get("tasks", {}).get("miner", {})
+        doc.loop = bool(miner_cfg.get("route_loop", True))
         self.route_doc = doc
         self.route_selected = 0 if doc.points else None
         self._route_refresh_list()
@@ -255,7 +257,7 @@ class BotMenu:
         self.route_list.delete(0, "end")
         if doc is None:
             return
-        issues = find_issues(doc.points)
+        issues = find_issues(doc.points, loop=doc.loop)
         for i, p in enumerate(doc.points):
             marks = []
             if i in issues.duplicates:
@@ -312,12 +314,12 @@ class BotMenu:
             cy = h - (oy + p.y * scale)  # ось Y карты — вверх
             return cx, cy
 
-        issues = find_issues(doc.points)
+        issues = find_issues(doc.points, loop=doc.loop)
         self._route_to_canvas = [to_canvas(p) for p in doc.points]
         n = len(doc.points)
         # рёбра
-        for i in range(n - 1):
-            a, b = self._route_to_canvas[i], self._route_to_canvas[i + 1]
+        for i in range(len(issues.edge_lengths)):
+            a, b = self._route_to_canvas[i], self._route_to_canvas[(i + 1) % n]
             color, width = "#55657f", 1
             if i in issues.long_edges:
                 color, width = "#e0483e", 2

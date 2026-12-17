@@ -105,6 +105,21 @@ class InputReleaseTests(unittest.TestCase):
 
 
 class InputControllerHeldTests(unittest.TestCase):
+    def test_failed_release_can_be_retried(self) -> None:
+        from unittest.mock import patch
+        from bot.input_ctl import InputController
+
+        ic = InputController()
+        with patch("bot.input_ctl.pydirectinput.keyDown"), patch(
+            "bot.input_ctl.pydirectinput.keyUp", side_effect=[OSError("test"), None]
+        ):
+            ic.key_down("w")
+            with self.assertLogs("bot.input", level="ERROR"):
+                self.assertEqual(ic.release_all(), [])
+            self.assertTrue(ic.is_held("w"))
+            self.assertEqual(ic.release_all(), ["w"])
+            self.assertFalse(ic.is_held("w"))
+
     def test_dry_run_tracks_and_releases(self) -> None:
         from bot.input_ctl import InputController
 

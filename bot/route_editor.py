@@ -27,7 +27,7 @@ class RouteIssues:
         return bool(self.duplicates or self.long_edges or self.steep_edges)
 
 
-def find_issues(points: list[Vec3], dup_tol: float = 1.0, max_edge: float = 12.0, max_dz: float = 4.0) -> RouteIssues:
+def find_issues(points: list[Vec3], dup_tol: float = 1.0, max_edge: float = 12.0, max_dz: float = 4.0, *, loop: bool = False) -> RouteIssues:
     issues = RouteIssues()
     n = len(points)
     for i in range(n):
@@ -35,8 +35,8 @@ def find_issues(points: list[Vec3], dup_tol: float = 1.0, max_edge: float = 12.0
             if points[i].dist(points[j]) < dup_tol:
                 issues.duplicates.add(i)
                 issues.duplicates.add(j)
-    for i in range(n - 1):
-        a, b = points[i], points[i + 1]
+    for i in range(n if loop and n > 1 else max(0, n - 1)):
+        a, b = points[i], points[(i + 1) % n]
         dist = a.dist(b)
         dz = abs(b.z - a.z)
         issues.edge_lengths.append(dist)
@@ -54,6 +54,7 @@ class RouteDoc:
     name: str = "маршрут"
     path: Path | None = None
     dirty: bool = False
+    loop: bool = True
 
     @classmethod
     def load(cls, path: Path) -> "RouteDoc":
@@ -131,7 +132,7 @@ class RouteDoc:
         return min(xs), max(xs), min(ys), max(ys), min(zs), max(zs)
 
     def summary(self) -> dict:
-        issues = find_issues(self.points)
+        issues = find_issues(self.points, loop=self.loop)
         total = sum(issues.edge_lengths)
         return {
             "points": len(self.points),

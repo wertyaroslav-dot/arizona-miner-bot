@@ -88,9 +88,30 @@ def find_play_button(h):
     return cx, cy
 
 
+def game_process(pid: int) -> bool:
+    try:
+        handle = win32api.OpenProcess(0x0400 | 0x0010, False, pid)  # QUERY_INFORMATION | VM_READ
+        try:
+            path = win32process.GetModuleFileNameEx(handle, 0)
+            return path.rsplit("\\", 1)[-1].lower() == "gta_sa.exe"
+        finally:
+            win32api.CloseHandle(handle)
+    except Exception:
+        return False
+
+
 def main() -> None:
-    subprocess.run(["taskkill", "/IM", "gta_sa.exe", "/F"], capture_output=True)
-    print("game killed, waiting launcher...")
+    game = find_any(class_name="Grand theft auto San Andreas", visible=False)
+    if game:
+        _, pid = win32process.GetWindowThreadProcessId(game)
+        if not game_process(pid):
+            print("game process could not be verified")
+            return
+        result = subprocess.run(["taskkill", "/PID", str(pid), "/F"], capture_output=True)
+        if result.returncode:
+            print("could not stop game process")
+            return
+    print("waiting launcher...")
     launcher = None
     for _ in range(40):
         launcher = find_window("Arizona")
@@ -103,6 +124,9 @@ def main() -> None:
     print("launcher:", launcher, win32gui.GetWindowRect(launcher))
     fg = force_foreground(launcher)
     print("launcher foreground:", fg)
+    if not fg:
+        return
+    _, launcher_pid = win32process.GetWindowThreadProcessId(launcher)
     time.sleep(0.8)
     btn = find_play_button(launcher)
     if btn:
@@ -120,7 +144,18 @@ def main() -> None:
     ok_done = False
     while time.time() < deadline and not ok_done:
         time.sleep(0.5)
-        dlg = find_any(class_name="#32770")
+        dlg = None
+        def find_device_dialog(h, _):
+            nonlocal dlg
+            if win32gui.IsWindowVisible(h) and win32gui.GetClassName(h) == "#32770":
+                _, pid = win32process.GetWindowThreadProcessId(h)
+                title = win32gui.GetWindowText(h).strip().lower()
+                if (pid == launcher_pid or game_process(pid)) and title in ("выбор устройства", "device selection", "select device"):
+                    if dlg is None:
+                        dlg = h
+            return True
+
+        win32gui.EnumWindows(find_device_dialog, None)
         if dlg:
             def child_cb(ch, _):
                 nonlocal ok_done

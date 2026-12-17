@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import math
+
 from pathlib import Path
 from typing import Any
 
@@ -40,6 +42,8 @@ def number_value(value: Any, where: str, *, minimum: float | None = None, maximu
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ConfigError(f"{where}: ожидается число, получено {value!r}")
     number = float(value)
+    if not math.isfinite(number):
+        raise ConfigError(f"{where}: ожидается конечное число")
     if minimum is not None and number < minimum:
         raise ConfigError(f"{where}: должно быть >= {minimum}")
     if maximum is not None and number > maximum:
