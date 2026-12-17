@@ -86,6 +86,7 @@ local cfgDefault = {
     adv = {
         esp_smart = false,
         autoroute = false,
+        forecast_patrol = true,
         turn_rate = 140,
         autohop = false,
         noafk = false,
@@ -157,7 +158,10 @@ local oreLib = {
         return 'empty', 0
     end,
     scan = { ok = true, error = nil, lastOkAt = 0 },
+    forecastToggle = imgui.ImBool(tobool(cfg.adv.forecast_patrol)),
     stop = { reason = nil, at = 0, detail = nil },
+    patrol = { mode = 'idle' },
+    summary = { ready = 0, soon = 0, mined = 0 },
 }
 -- Батчевый лог: строки копятся в памяти и пишутся одним разом (раньше был open/append/close
 -- на каждое сообщение чата — при спаме Arizona это давало микро-фризы в главном потоке игры).
@@ -296,8 +300,8 @@ local TABS = {
     u8'Маршруты',
     u8'Авто-ответ'
 }
-local NEON1    = imgui.ImVec4(0.05, 0.85, 1.00, 1.00)  -- cyan accent
-local NEON2    = imgui.ImVec4(0.61, 0.35, 1.00, 1.00)  -- purple accent
+local NEON1    = imgui.ImVec4(0.47, 0.83, 1.00, 1.00)  -- cyan accent
+local NEON2    = imgui.ImVec4(0.67, 0.78, 0.97, 1.00)  -- purple accent
 local NEON3    = imgui.ImVec4(0.00, 1.00, 0.72, 1.00)  -- emerald
 local COL_ON   = imgui.ImVec4(0.00, 0.72, 0.92, 1.00)
 local COL_ONH  = imgui.ImVec4(0.05, 0.85, 1.00, 1.00)
@@ -305,7 +309,7 @@ local COL_OFF  = imgui.ImVec4(0.12, 0.14, 0.19, 1.00)
 local COL_OFFH = imgui.ImVec4(0.18, 0.21, 0.28, 1.00)
 local COL_OK   = imgui.ImVec4(0.20, 1.00, 0.55, 1.00)
 local COL_WARN = imgui.ImVec4(1.00, 0.65, 0.00, 1.00)
-local COL_DIM  = imgui.ImVec4(0.35, 0.40, 0.50, 1.00)
+local COL_DIM  = imgui.ImVec4(0.63, 0.69, 0.76, 1.00)
 local themeApplied = false
 local function applyTheme()
     local s = imgui.GetStyle()
@@ -332,7 +336,7 @@ local function applyTheme()
     end
     C('Text',                0.92, 0.96, 0.99, 1.00)
     C('TextDisabled',        0.40, 0.48, 0.56, 1.00)
-    C('WindowBg',            0.028,0.035,0.055,0.98)
+    C('WindowBg',            0.045,0.065,0.090,0.98)
     C('ChildBg',             0.045,0.055,0.080,0.60)
     C('PopupBg',             0.040,0.050,0.075,0.98)
     C('Border',              0.05, 0.85, 1.00, 0.18)
@@ -341,7 +345,7 @@ local function applyTheme()
     C('FrameBgHovered',      0.10, 0.18, 0.26, 1.00)
     C('FrameBgActive',       0.05, 0.85, 1.00, 0.25)
     C('TitleBg',             0.025,0.030,0.050,1.00)
-    C('TitleBgActive',       0.035,0.25, 0.38, 1.00)
+    C('TitleBgActive',       0.09, 0.16, 0.23, 1.00)
     C('TitleBgCollapsed',    0.025,0.030,0.050,0.75)
     C('Button',              0.08, 0.12, 0.18, 1.00)
     C('ButtonHovered',       0.05, 0.55, 0.85, 0.45)
@@ -395,17 +399,18 @@ local function drawTabs()
     local tabCount = #TABS
     local padding = 4
     local availW = windowW - 32
-    local tabW = floor((availW - padding * (tabCount - 1)) / tabCount)
+    local columns = math.min(tabCount, 4)
+    local tabW = floor((availW - padding * (columns - 1)) / columns)
     if tabW < 45 then tabW = 45 end
     imgui.PushStyleVar(imgui.StyleVar.FrameRounding, 8)
     imgui.PushStyleVar(imgui.StyleVar.ItemSpacing, imgui.ImVec2(padding, 8))
     for i = 1, tabCount do
-        if i > 1 then imgui.SameLine() end
+        if i > 1 and (i - 1) % columns ~= 0 then imgui.SameLine() end
         local sel = (activeTab == i)
         if sel then
-            imgui.PushStyleColor(imgui.Col.Button,        imgui.ImVec4(0.50, 0.28, 0.90, 1.00))
-            imgui.PushStyleColor(imgui.Col.ButtonHovered, imgui.ImVec4(0.55, 0.32, 0.95, 1.00))
-            imgui.PushStyleColor(imgui.Col.ButtonActive,  imgui.ImVec4(0.61, 0.35, 1.00, 1.00))
+            imgui.PushStyleColor(imgui.Col.Button,        imgui.ImVec4(0.14, 0.34, 0.52, 1.00))
+            imgui.PushStyleColor(imgui.Col.ButtonHovered, imgui.ImVec4(0.18, 0.40, 0.60, 1.00))
+            imgui.PushStyleColor(imgui.Col.ButtonActive,  imgui.ImVec4(0.20, 0.45, 0.67, 1.00))
             imgui.PushStyleColor(imgui.Col.Text,          imgui.ImVec4(1.00, 1.00, 1.00, 1.00))
         else
             imgui.PushStyleColor(imgui.Col.Button,        imgui.ImVec4(0.06, 0.08, 0.12, 1.00))
@@ -916,6 +921,7 @@ local function oreInsert(k, rec)
     oreDB[k] = rec
     gridAdd(k, rec.x, rec.y)
     oreCount = oreCount + 1
+    dbSavePending = true
     return true
 end
 local function oreKey(x, y, z)
@@ -957,6 +963,40 @@ local function forEachOreNear(px, py, radiusCells, fn)
         end
     end
 end
+-- Plan a visit using distance along the recorded loop. Only track points
+-- with a reliable mining timestamp that are close to a route waypoint.
+function oreLib.planPatrol(route, startIndex, entryDistance, now, spawnTime, blockedUntil)
+    local best
+    for _, direction in ipairs({1, -1}) do
+        local index, distance = startIndex, entryDistance
+        for _ = 1, #route do
+            if distance > 140 then break end
+            local wp = route[index]
+            forEachOreNear(wp.x, wp.y, 1, function(key, ore)
+                if (blockedUntil[key] or 0) > now or math.abs(ore.z - wp.z) > 2.5 then return end
+                local gap = getDist(wp.x, wp.y, wp.z, ore.x, ore.y, ore.z)
+                if gap > 7 then return end
+                local state, eta = oreLib.spotState(ore, now, spawnTime)
+                if state ~= 'mined' and state ~= 'expired' then return end
+                local travel = (distance + gap) / 4
+                local waitTime = eta - travel
+                if eta < -35 or waitTime > 8 then return end
+                local score = math.max(eta, travel) + math.max(0, -eta) * 0.25 + gap * 0.4
+                if not best or score < best.score or (score == best.score and key < best.key) then
+                    best = {key = key, index = index, direction = direction, at = now + eta, score = score}
+                end
+            end)
+            local nextIndex = (index - 1 + direction) % #route + 1
+            local wpNext = route[nextIndex]
+            local segment = getDist(wp.x, wp.y, wp.z, wpNext.x, wpNext.y, wpNext.z)
+            if segment > 12 or math.abs(wpNext.z - wp.z) > 2.5 then break end
+            distance = distance + segment
+            index = nextIndex
+        end
+    end
+    return best
+end
+
 local function dbLoad()
     local f = io.open(DB_FILE, 'r')
     if not f then return end
@@ -974,13 +1014,29 @@ local function dbLoad()
     end
     f:close()
 end
+pcall(function()
+    ffi.cdef[[ int MoveFileExA(const char* lpExistingFileName, const char* lpNewFileName, unsigned long dwFlags); ]]
+end)
+function oreLib.atomicWrite(path, content)
+    local tmp = path .. '.tmp'
+    local f = io.open(tmp, 'w')
+    if not f then return false end
+    local written = f:write(content)
+    local closed = f:close()
+    if not written or not closed then os.remove(tmp); return false end
+    local ok, result = pcall(function() return ffi.C.MoveFileExA(tmp, path, 9) end)
+    local moved = ok and result ~= 0
+    if not moved then moved = os.rename(tmp, path) and true or false end
+    if not moved then os.remove(tmp) end
+    return moved
+end
 local function dbSave()
-    local f = io.open(DB_FILE, 'w')
-    if not f then return end
-    for k, d in pairs(oreDB) do
-        f:write(sfmt('%.3f|%.3f|%.3f|%d|%d|%d|%d|%d\n', d.x, d.y, d.z, d.ls or 0, d.ct or 0, d.type or 0, d.locked and 1 or 0, d.timer and 1 or 0))
+    local lines = {}
+    for _, d in pairs(oreDB) do
+        lines[#lines + 1] = sfmt('%.3f|%.3f|%.3f|%d|%d|%d|%d|%d\n',
+            d.x, d.y, d.z, d.ls or 0, d.ct or 0, d.type or 0, d.locked and 1 or 0, d.timer and 1 or 0)
     end
-    f:close()
+    return oreLib.atomicWrite(DB_FILE, table.concat(lines))
 end
 local function dbSaveDebounced()
     dbSavePending = true
@@ -1108,30 +1164,36 @@ function imgui.OnDrawFrame()
     imgui.ShowCursor = true
     imgui.SetNextWindowSize(imgui.ImVec2(680, 560), imgui.Cond.FirstUseEver)
     imgui.SetNextWindowPos(imgui.ImVec2(200, 200), imgui.Cond.FirstUseEver)
-    imgui.Begin(u8'Ultimate Miner##mainwnd', ui.window, imgui.WindowFlags.NoCollapse)
-    -- ===== Premium Header =====
-    local ww = imgui.GetWindowWidth()
-    imgui.SetCursorPosX(16)
-    imgui.PushStyleColor(imgui.Col.Text, NEON1)
-    imgui.Text(u8'ULTIMATE MINER')
-    imgui.PopStyleColor()
+    if imgui.Begin('Arizona Miner##mainwnd', ui.window, imgui.WindowFlags.NoCollapse) == false then
+        imgui.End()
+        return
+    end
+    local running = ui.autoroute.v or ui.automine.v
+    local status = not running and u8'Остановлен' or (ui.bot_paused and u8'Пауза' or u8'Работает')
+    imgui.TextColored(running and not ui.bot_paused and COL_OK or COL_WARN, status)
+    if running then
+        imgui.SameLine()
+        if imgui.Button(ui.bot_paused and u8'Продолжить##session' or u8'Пауза##session') then
+            ui.bot_paused = not ui.bot_paused
+        end
+    end
+    local patrol = oreLib.patrol
+    local stats = oreLib.summary
+    local routeName = cfg.routes.active ~= '' and u8(cfg.routes.active) or u8'Встроенный'
+    imgui.TextWrapped(sfmt(u8'Маршрут: %s', routeName))
+    imgui.TextColored(NEON1, sfmt(u8'Точек в базе: %d', oreCount))
     imgui.SameLine()
-    imgui.TextColored(imgui.ImVec4(0.35, 0.40, 0.50, 1.00), 'v2.1')
+    imgui.TextColored(COL_OK, sfmt(u8'Видно: %d', stats.ready))
     imgui.SameLine()
-    imgui.SetCursorPosX(ww - 180)
-    imgui.TextColored(NEON2, sfmt(u8'Точек в базе: %d', oreCount))
-    -- Gradient separator
-    imgui.Spacing()
-    imgui.PushStyleColor(imgui.Col.Separator, imgui.ImVec4(0.05, 0.85, 1.00, 0.40))
+    imgui.TextColored(NEON2, sfmt(u8'Скоро: %d', stats.soon))
+    if not oreLib.scan.ok then
+        imgui.TextColored(COL_WARN, u8'Скан шахты устарел')
+    elseif running and not ui.bot_paused and patrol.mode == 'forecast' then
+        imgui.TextColored(NEON1, sfmt(u8'Прогноз: точка маршрута №%d · спавн через %d с',
+            patrol.index, math.max(0, patrol.at - ostime())))
+    end
     imgui.Separator()
-    imgui.PopStyleColor()
-    imgui.Spacing()
-    -- Tab bar
     drawTabs()
-    imgui.Spacing()
-    imgui.PushStyleColor(imgui.Col.Separator, imgui.ImVec4(0.61, 0.35, 1.00, 0.30))
-    imgui.Separator()
-    imgui.PopStyleColor()
     imgui.Spacing()
     -- ===== Tab Content =====
     if activeTab == 1 then
@@ -1174,7 +1236,11 @@ function imgui.OnDrawFrame()
     elseif activeTab == 3 then
         -- ===== Авто =====
         if uiToggle(u8'Авто-маршрут', ui.autoroute) then cfg.adv.autoroute = ui.autoroute.v; saveCfg() end
-        imgui.TextWrapped(u8'Сам бегает к готовой руде (или встаёт под ту, что вот-вот появится). Копание оставь на Авто-выкапывание.')
+        local forecast = oreLib.forecastToggle
+        if uiToggle(u8'Патруль по таймерам руды', forecast) then
+            cfg.adv.forecast_patrol = forecast.v; saveCfg()
+        end
+        imgui.TextWrapped(u8'Готовая руда в приоритете. Пока её нет, бот выбирает направление по таймерам известных точек вдоль маршрута.')
         imgui.Spacing()
         imgui.Separator()
         imgui.Spacing()
@@ -1740,9 +1806,8 @@ function main()
             -- Debounced disk write: at most once every 5s instead of on every change.
             if changed then dbSaveDebounced() end
             if dbSavePending and (osclock() - lastDbSaveTime) > 5.0 then
-                dbSave()
+                dbSavePending = not dbSave()
                 lastDbSaveTime = osclock()
-                dbSavePending  = false
             end
         end
     end)
@@ -1917,7 +1982,7 @@ function main()
             local best, bestD = nil, 1e9
             local charsList = nil
             for k, d in pairs(oreDB) do
-                if d.active == true then
+                if d.active == true and math.abs(d.z - pz) < 4.5 then
                     local ban = routeBanned[k]
                     if (not ban or clk >= ban) then
                         local dist = getDist(px, py, pz, d.x, d.y, d.z)
@@ -2087,7 +2152,18 @@ function main()
         end
         -- ---- smooth route follower (look-ahead, never stops between dense points) ----
         local LOOKAHEAD = 7.0
-        local routeIdx  = 1
+        local routeIdx, direction = 1, 1
+        local lastPlanAt, plan, plannedRoute = 0, nil, nil
+        local forecastBlocked = {}
+        local holdUntil = nil
+        local function setPatrol(mode)
+            oreLib.patrol = plan and mode == 'forecast'
+                and {mode = mode, index = plan.index, at = plan.at}
+                or {mode = mode}
+        end
+        local function nextWaypoint(index, steps)
+            return (index - 1 + direction * (steps or 1)) % #MINE_ROUTE + 1
+        end
         local function followRoute()
             local lastCheck = osclock()
             local lpx, lpy  = getCharCoordinates(PLAYER_PED)
@@ -2100,37 +2176,75 @@ function main()
                     stopMoving(); return 'abort'
                 end
                 if #MINE_ROUTE == 0 then stopMoving(); return 'abort' end
-                if routeIdx > #MINE_ROUTE then routeIdx = 1 end
+                if plannedRoute ~= MINE_ROUTE or routeIdx > #MINE_ROUTE then
+                    local x, y, z = getCharCoordinates(PLAYER_PED)
+                    routeIdx, direction = nearestRouteIdx(x, y, z), 1
+                    plan, plannedRoute, lastPlanAt = nil, MINE_ROUTE, 0
+                end
                 local cx, cy, cz = getCharCoordinates(PLAYER_PED)
                 -- detour to a ready ore nearby?
                 if (osclock() - oreT) > 0.3 then
                     oreT = osclock()
                     local k = nearbyReadyOreKey(cx, cy, cz)
-                    if k then detourKey = k; return 'ore' end
+                    if k then
+                        plan, holdUntil = nil, nil
+                        setPatrol('ore')
+                        detourKey = k
+                        stopMoving()
+                        return 'ore'
+                    end
+                    local now = ostime()
+                    if not tobool(cfg.adv.forecast_patrol) or not freshOreScan() then
+                        plan, holdUntil = nil, nil
+                    elseif plan and (not oreDB[plan.key] or not oreDB[plan.key].timer or now > plan.at + 40) then
+                        plan = nil
+                    end
+                    if not plan and tobool(cfg.adv.forecast_patrol) and freshOreScan() and now - lastPlanAt >= 4 then
+                        lastPlanAt = now
+                        local wp = MINE_ROUTE[routeIdx]
+                        local entry = getDist(cx, cy, cz, wp.x, wp.y, wp.z)
+                        plan = oreLib.planPatrol(MINE_ROUTE, routeIdx, entry, now, tonumber(cfg.main.spawn_time) or 380, forecastBlocked)
+                        if plan then direction, holdUntil = plan.direction, nil end
+                    end
+                    setPatrol(plan and 'forecast' or 'patrol')
                 end
                 -- advance past waypoints already reached
-                local g1 = 0
+                local g1, waiting = 0, false
                 while g1 < #MINE_ROUTE
                       and getDist(cx, cy, cz, MINE_ROUTE[routeIdx].x, MINE_ROUTE[routeIdx].y, MINE_ROUTE[routeIdx].z) < ROUTE_ARRIVE do
-                    routeIdx = routeIdx + 1; if routeIdx > #MINE_ROUTE then routeIdx = 1 end
+                    if plan and routeIdx == plan.index then
+                        local now = ostime()
+                        if not holdUntil then holdUntil = math.min(now + 4, plan.at + 1) end
+                        if now < holdUntil then waiting = true; break end
+                        holdUntil = nil
+                        forecastBlocked[plan.key] = now + 45
+                        plan = nil
+                        setPatrol('patrol')
+                    end
+                    routeIdx = nextWaypoint(routeIdx)
                     g1 = g1 + 1
                 end
                 -- anti-circling: if the current waypoint can't be reached within a few
                 -- seconds (unreachable/elevated point), skip it instead of orbiting forever
                 local wp = MINE_ROUTE[routeIdx]
                 local wpDistance = getDist(cx, cy, cz, wp.x, wp.y, wp.z)
-                if routeIdx ~= prevIdx or wpDistance < bestDistance - 0.5 then
+                if waiting or routeIdx ~= prevIdx or wpDistance < bestDistance - 0.5 then
                     prevIdx, idxTimer, bestDistance = routeIdx, osclock(), wpDistance
                 elseif osclock() - idxTimer > 4.0 then
-                    routeIdx = routeIdx % #MINE_ROUTE + 1
+                    if plan and routeIdx == plan.index then
+                        forecastBlocked[plan.key] = ostime() + 45
+                        plan = nil
+                        setPatrol('patrol')
+                    end
+                    routeIdx = nextWaypoint(routeIdx)
                     prevIdx, idxTimer, bestDistance = routeIdx, osclock(), math.huge
                 end
                 -- aim at a point a few metres further along -> continuous running
                 local ti, tw = routeIdx, MINE_ROUTE[routeIdx]
                 local acc = getDist(cx, cy, cz, tw.x, tw.y, tw.z)
                 local g2 = 0
-                while acc < LOOKAHEAD and g2 < 8 do
-                    local ni = ti + 1; if ni > #MINE_ROUTE then ni = 1 end
+                while not waiting and acc < LOOKAHEAD and g2 < 8 and (not plan or ti ~= plan.index) do
+                    local ni = nextWaypoint(ti)
                     local nw = MINE_ROUTE[ni]
                     local segment = getDist(tw.x, tw.y, tw.z, nw.x, nw.y, nw.z)
                     if segment > 12.0 or (tw.x - cx) * (nw.x - tw.x) + (tw.y - cy) * (nw.y - tw.y) < 0 then break end
@@ -2141,8 +2255,13 @@ function main()
                 local dx, dy = tw.x - cx, tw.y - cy
                 local dl = sqrt(dx * dx + dy * dy)
                 if dl > 0 then dx, dy = dx / dl, dy / dl end
-                local vx, vy = chooseHeading(cx, cy, cz, dx, dy, true)
-                local movement = steerAndMove(cx, cy, cz, vx, vy, dl, true)
+                local movement = 'waiting'
+                if waiting then
+                    stopMoving()
+                else
+                    local vx, vy = chooseHeading(cx, cy, cz, dx, dy, true)
+                    movement = steerAndMove(cx, cy, cz, vx, vy, dl, true)
+                end
                 if movement == 'turning' then idxTimer = osclock() end
                 -- stuck detection by actual player movement
                 if movement ~= 'moving' then
@@ -2155,7 +2274,10 @@ function main()
                         if not routeAllowed() then stopMoving(); return 'abort' end
                         setGameKeyState(2, (bounces % 2 == 0) and -128 or 128); wait(250); setGameKeyState(2, 0)
                         if bounces >= MAX_BOUNCE then
-                            routeIdx = routeIdx + 3; if routeIdx > #MINE_ROUTE then routeIdx = routeIdx - #MINE_ROUTE end
+                            if plan then forecastBlocked[plan.key] = ostime() + 45 end
+                            plan = nil
+                            setPatrol('patrol')
+                            routeIdx = nextWaypoint(routeIdx, 3)
                             bounces = 0
                         end
                     else
@@ -2181,6 +2303,8 @@ function main()
                 if not wasActive then resync = true; wasActive = true; syncCamAngle() end
                 local oreKey = nearbyReadyOreKey(px, py, pz)
                 if oreKey then
+                    plan = nil
+                    setPatrol('ore')
                     routeTarget = oreKey
                     if walkToOre(oreKey) then waitAndMine(oreKey) end
                     resync = true                       -- recompute nearest waypoint after detour
@@ -2198,6 +2322,8 @@ function main()
                     wait(500)
                 end
             else
+                plan = nil
+                setPatrol('idle')
                 releaseCam()
                 wasActive = false
                 wait(300)
@@ -2273,23 +2399,7 @@ function main()
         local stateFile     = cfgDir .. 'ai_queue.state'
         local ackDir        = cfgDir .. 'ai_ack\\'
         local statusFile    = cfgDir .. 'ai_status.txt'
-        local okffi = pcall(function()
-            ffi.cdef[[ int MoveFileExA(const char* lpExistingFileName, const char* lpNewFileName, unsigned long dwFlags); ]]
-        end)
-        local function atomicWrite(path, content)
-            local tmp = path .. '.tmp'
-            local f = io.open(tmp, 'w')
-            if not f then return false end
-            f:write(content); f:close()
-            local moved = false
-            if okffi then
-                local okc, res = pcall(function() return ffi.C.MoveFileExA(tmp, path, 9) end)
-                moved = okc and res ~= 0
-            end
-            if not moved then moved = os.rename(tmp, path) and true or false end
-            if not moved then os.remove(tmp) end
-            return moved
-        end
+        local atomicWrite = oreLib.atomicWrite
         local setMap = {
             ['adv.autoroute']    = function(v) ui.autoroute.v = (v ~= 0); cfg.adv.autoroute = (v ~= 0) end,
             ['adv.esp_smart']    = function(v) ui.esp_smart.v = (v ~= 0); cfg.adv.esp_smart = (v ~= 0) end,
@@ -2496,6 +2606,12 @@ function main()
             kv('player_y', string.format('%.2f', py))
             kv('player_z', string.format('%.2f', pz))
             kv('route', cfg.routes.active or '')
+            kv('patrol_mode', oreLib.patrol.mode)
+            if oreLib.patrol.mode == 'forecast' then
+                kv('patrol_waypoint', oreLib.patrol.index)
+                kv('patrol_spawn_eta', math.max(0, oreLib.patrol.at - nowS))
+            end
+            oreLib.summary = {ready = ready, soon = soon, mined = minedSpots}
             kv('hospital_guard', tobool(cfg.main.hospital) and 1 or 0)
             kv('hospital_points', #oreLib.hosp.points)
             kv('in_hospital', oreLib.hosp.isPos(px, py, pz) and 1 or 0)

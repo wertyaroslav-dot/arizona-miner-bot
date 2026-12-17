@@ -61,7 +61,7 @@ STATUS_KEYS = (
     "esp_smart", "esp_basic", "stats", "ore_models", "ores_total", "ores_ready", "ores_soon",
     "ores_soon_window", "ores_mined", "mined_total", "spawn_samples",
     "scan", "scan_ok_at", "scan_error",
-    "stop_reason", "stop_at",
+    "stop_reason", "stop_at", "patrol_mode", "patrol_waypoint", "patrol_spawn_eta",
     "player_x", "player_y", "player_z", "route", "walkspeed",
     "hospital_guard", "hospital_points", "in_hospital", "contract",
 )
