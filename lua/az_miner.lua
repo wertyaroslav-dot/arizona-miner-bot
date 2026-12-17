@@ -160,7 +160,7 @@ local oreLib = {
     scan = { ok = true, error = nil, lastOkAt = 0 },
     forecastToggle = imgui.ImBool(tobool(cfg.adv.forecast_patrol)),
     stop = { reason = nil, at = 0, detail = nil },
-    recovery = { untilAt = 0 },
+    recovery = { untilAt = 0, active = false },
     lastDigAttempt = -math.huge,
     patrol = { mode = 'idle' },
     summary = { ready = 0, soon = 0, mined = 0 },
@@ -1243,8 +1243,10 @@ function imgui.OnDrawFrame()
     local stats = oreLib.summary
     if not running and oreLib.stop.detail and oreLib.stop.detail ~= '' then
         imgui.TextWrapped(sfmt(u8'Причина остановки: %s', u8(oreLib.stop.detail)))
+    elseif running and oreLib.recovery.active then
+        imgui.TextColored(COL_WARN, u8'Повторный подход к руде')
     elseif running and osclock() < oreLib.recovery.untilAt then
-        imgui.TextColored(COL_WARN, u8'Добыча прервана, восстанавливаюсь')
+        imgui.TextColored(COL_WARN, u8'Жду, пока персонаж встанет')
     end
     local routeName = cfg.routes.active ~= '' and u8(cfg.routes.active) or u8'Встроенный'
     imgui.TextWrapped(sfmt(u8'Маршрут: %s', routeName))
@@ -2206,9 +2208,8 @@ function main()
                 if oreLib.playerUnsteady() or distance > 3.5 then
                     oreLib.releaseInput()
                     oreLib.recovery.untilAt = now + 1.0
-                    routeBanned[tgtKey] = now + 4.0
                     oreLib.log(sfmt('[RECOVERY] перемещение или падение: цель %s, дистанция %.1f м', tgtKey, distance))
-                    return
+                    return 'interrupted'
                 end
                 if attempt.rewardAt and not animating then
                     local duration = attempt.rewardAt - (animationStartedAt or started)
@@ -2244,9 +2245,8 @@ function main()
                         elseif lastAnimationAt then
                             if now - lastAnimationAt >= settleTime then
                                 oreLib.recovery.untilAt = now + 1
-                                routeBanned[tgtKey] = now + 4
                                 oreLib.log('[RECOVERY] анимация завершилась без сообщения о добыче')
-                                return
+                                return 'interrupted'
                             end
                         elseif now - attemptT >= stallT then
                             if repositions >= 2 then
@@ -2275,13 +2275,57 @@ function main()
             end
         end
 
+        local function returnToOre(tgtKey, td, attempt)
+            local deadline = osclock() + 8
+            while routeAllowed() and oreDB[tgtKey] == td and osclock() < deadline do
+                if attempt.rewardAt then return 'rewarded' end
+                if canNavigate() and freshOreScan() then
+                    if not td.active then return 'gone' end
+                    local x, y, z = getCharCoordinates(PLAYER_PED)
+                    if abs(td.z - z) > 3.5 or getDist(x, y, z, td.x, td.y, td.z) > 18 then
+                        return 'too_far'
+                    end
+                    syncCamAngle()
+                    local arrived = walkToOre(tgtKey)
+                    if attempt.rewardAt then return 'rewarded' end
+                    if not routeAllowed() then return 'stopped' end
+                    if arrived and oreDB[tgtKey] == td then return 'arrived' end
+                    return 'unreachable'
+                end
+                wait(100)
+            end
+            return routeAllowed() and 'expired' or 'stopped'
+        end
+
         local function waitAndMine(tgtKey)
             local td = oreDB[tgtKey]
             if not td then return end
+            local retries, maxRetries = 0, 2
             local attempt = {key = tgtKey}
             oreLib.mining = attempt
             oreLib.log(sfmt('[MINE] start (%.1f,%.1f,%.1f)', td.x, td.y, td.z))
-            mineAt(tgtKey, td, attempt)
+            while mineAt(tgtKey, td, attempt) == 'interrupted' do
+                if retries >= maxRetries then
+                    routeBanned[tgtKey] = osclock() + 20
+                    oreLib.log('[RECOVERY] лимит повторных подходов, выбираю новую цель')
+                    break
+                end
+                retries = retries + 1
+                oreLib.recovery.active = true
+                oreLib.log(sfmt('[RECOVERY] возврат к цели %s, попытка %d/%d', tgtKey, retries, maxRetries))
+                local result = returnToOre(tgtKey, td, attempt)
+                oreLib.recovery.active = false
+                if result ~= 'arrived' then
+                    if result ~= 'stopped' then
+                        local cooldown = result == 'rewarded' and 4 or 20
+                        routeBanned[tgtKey] = math.max(routeBanned[tgtKey] or 0, osclock() + cooldown)
+                    end
+                    oreLib.log(sfmt('[RECOVERY] завершение повторного подхода: %s (%s)', tgtKey, result))
+                    break
+                end
+                attempt = {key = tgtKey}
+                oreLib.mining = attempt
+            end
             oreLib.mining = nil
         end
         -- ---- smooth route follower (look-ahead, never stops between dense points) ----
@@ -2735,7 +2779,7 @@ function main()
                 kv('stop_at', oreLib.stop.at or 0)
                 kv('stop_detail', (oreLib.stop.detail or ''):gsub('[\r\n]+', ' '))
             end
-            kv('recovering', osclock() < oreLib.recovery.untilAt and 1 or 0)
+            kv('recovering', (oreLib.recovery.active or osclock() < oreLib.recovery.untilAt) and 1 or 0)
             kv('player_x', string.format('%.2f', px))
             kv('player_y', string.format('%.2f', py))
             kv('player_z', string.format('%.2f', pz))
