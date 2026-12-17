@@ -225,6 +225,26 @@ class SignalMonitorTests(unittest.TestCase):
         for text in ("окно игры не в фокусе", "нет подтверждения", "застрял", "проверка связи", "AFK 00:20"):
             self.assertIsNone(mon.classify(text))
 
+    def test_generic_mining_and_chat_text_does_not_stop(self) -> None:
+        mon = AdminSignalMonitor(None)
+        for text in (
+            "Руда заморожена. Повторите попытку.", "Игрок: Администратор наблюдает за вами",
+            "[Реклама] Фриз, больница, режим наблюдения", "Вы заморожены",
+            "Вы были заморожены администратором?", "Заморозка снята",
+            "Администратор Ivan заморозил другого игрока", "Администратор Ivan завершил наблюдение за вами",
+        ):
+            with self.subTest(text=text):
+                self.assertIsNone(mon.classify(text))
+
+    def test_moonloader_log_supports_cp1251_and_split_utf8(self) -> None:
+        mon = AdminSignalMonitor(None)
+        raw = "18:22:05 [CHAT] {FFAA00}[Сервер] Вы были заморожены администратором Ivan\n"
+        self.assertEqual(mon.poll_bytes(raw.encode("cp1251"))[0], "freeze")
+        raw = "18:22:10 [CHAT] Администратор Ivan[42] начал наблюдение за вами\n".encode()
+        split = raw.index("А".encode()) + 1
+        self.assertIsNone(mon.poll_bytes(raw[:split]))
+        self.assertEqual(mon.poll_bytes(raw[split:])[0], "spec")
+
     def test_engine_monitor_polls_file(self) -> None:
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

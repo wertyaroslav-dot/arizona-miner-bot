@@ -2688,40 +2688,32 @@ function main()
             if not okLoop then oreLib.log('[API-ERR] loop: ' .. tostring(errLoop)) end
         end
     end)
-    -- Hospital guard: при смерти/больнице выключаем бота и запоминаем точку больницы
+    -- Confirm state across two samples before ending an active session.
     lua_thread.create(function()
-        local wasDead = false
-        local deadAt = nil
-        local deadX, deadY, deadZ = 0, 0, 0
+        local deadSamples, hospitalSamples = 0, 0
         while true do
             wait(250)
-            if tobool(cfg.main.hospital) then
+            if tobool(cfg.main.hospital) and (ui.autoroute.v or ui.automine.v) then
                 local px, py, pz = getCharCoordinates(PLAYER_PED)
-                local dead = isCharDead(PLAYER_PED)
-                if dead then
-                    if not wasDead then
-                        wasDead = true
-                        deadAt = osclock()
-                        deadX, deadY, deadZ = px, py, pz
-                        if ui.autoroute.v or ui.automine.v then
-                            oreLib.hosp.disable('death', '¬ы погибли Ч бот выключен')
-                        end
-                    end
-                elseif wasDead then
-                    wasDead = false
-                    -- если после смерти персонажа перенесло в другое место Ч это и есть больница, запоминаем
-                    if deadAt and (osclock() - deadAt) < 180 and not oreLib.inMine(px, py, pz)
-                        and getDist(px, py, pz, deadX, deadY, deadZ) > 30.0 then
-                        oreLib.hosp.add(px, py, pz)
-                    end
-                    if ui.autoroute.v or ui.automine.v then
-                        oreLib.hosp.disable('hospital', 'ѕосле смерти бот выключен')
-                    end
-                elseif not oreLib.inMine(px, py, pz) and oreLib.hosp.isPos(px, py, pz) then
-                    if ui.autoroute.v or ui.automine.v then
-                        oreLib.hosp.disable('hospital', '¬ы в больнице Ч бот выключен')
-                    end
+                if isCharDead(PLAYER_PED) then
+                    deadSamples = deadSamples + 1
+                else
+                    deadSamples = 0
                 end
+                local inHospital = not oreLib.inMine(px, py, pz) and oreLib.hosp.isPos(px, py, pz)
+                if inHospital and not isCharPlayingAnim(PLAYER_PED, 'BOMBER_plant')
+                    and osclock() - oreLib.lastDigAttempt >= 4 then
+                    hospitalSamples = hospitalSamples + 1
+                else
+                    hospitalSamples = 0
+                end
+                if deadSamples >= 2 then
+                    oreLib.hosp.disable('death', '¬ы погибли Ч бот выключен')
+                elseif hospitalSamples >= 2 then
+                    oreLib.hosp.disable('hospital', 'ѕерсонаж в сохранЄнной точке больницы')
+                end
+            else
+                deadSamples, hospitalSamples = 0, 0
             end
         end
     end)
@@ -2929,9 +2921,45 @@ function oreLib.lowerGameText(text)
     end):gsub('\168', '\184'))
 end
 
+function oreLib.noticeText(text)
+    local normalized = oreLib.lowerGameText(text)
+    normalized = normalized:gsub('{%x%x%x%x%x%x%x%x}', ''):gsub('{%x%x%x%x%x%x}', '')
+    normalized = normalized:gsub('^%s+', ''):gsub('%s+$', '')
+    normalized = normalized:gsub('^%[сервер%]%s*[:%-]?%s*', '')
+    return normalized:gsub('^%[администраци€%]%s*[:%-]?%s*', '')
+end
+
+function oreLib.adminNotice(text)
+    if text:find('сн€т', 1, true) or text:find('размороз', 1, true)
+        or text:find('окончен', 1, true) or text:find('завершен', 1, true)
+        or text:find('завершЄн', 1, true) or text:find('?', 1, true) then return end
+
+    local passive = text:gsub('^вы были ', 'вы ')
+    if passive:match('^вы заморожены администратором[%s%.!]') or passive == 'вы заморожены администратором' then
+        return 'freeze'
+    end
+
+    local action = text:match('^администратор%s+(.+)$')
+    if action then
+        -- An optional nickname and player ID can precede the action.
+        if not action:match('^заморозил%s') and not action:match('^наблюдает%s')
+            and not action:match('^начал%s') and not action:match('^следит%s') then
+            local tail, count = action:gsub('^[%w_.%-]+%[%d+%]%s+', '', 1)
+            action = count > 0 and tail or action:gsub('^[%w_.%-]+%s+', '', 1)
+        end
+        local sentence = action .. ' '
+        if sentence:match('^заморозил вас[%s%.!]') then return 'freeze' end
+        if sentence:match('^начал наблюдение за вами[%s%.!]') or sentence:match('^наблюдает за вами[%s%.!]')
+            or sentence:match('^следит за вами[%s%.!]') then return 'spec' end
+    end
+    if text == 'за вами наблюдает администратор'
+        or text:match('^за вами наблюдает администратор[%s%.!]') then return 'spec' end
+end
+
 function oreLib.isHospitalNotice(text)
-    return text:find('вы попали в больниц', 1, true) or text:find('вы находитесь в больниц', 1, true)
-        or text:find('вас доставили в больниц', 1, true) or text:find('вас доставили в госпитал', 1, true)
+    if text:find('?', 1, true) then return false end
+    return text:find('^вы попали в больниц') or text:find('^вы находитесь в больниц')
+        or text:find('^вас доставили в больниц') or text:find('^вас доставили в госпитал')
 end
 
 function oreLib.isMissingToolNotice(text)
@@ -2941,28 +2969,21 @@ end
 
 function hook.onServerMessage(color, text)
     if type(text) == 'string' then oreLib.log('[CHAT] ' .. text) end
-    if type(text) == 'string' then
-        local ltA = text:lower()
-        local botOn = ui.autoroute.v or ui.automine.v
-        local cleared = ltA:find('сн€т') ~= nil or ltA:find('размороз') ~= nil or ltA:find('окончен') ~= nil
-        if botOn and not cleared and (ltA:find('замороз') or ltA:find('заморож') or ltA:find('фриз')) then
-            oreLib.adminStop('admin_freeze', text)
-        elseif botOn and (ltA:find('наблюдает за вами') or ltA:find('следит за вами') or ltA:find('режим наблюдени€') or ltA:find('на спек') or ltA:find('спектейт')) then
-            oreLib.adminStop('admin_spec', text)
-        end
-    end
-    if type(text) == 'string' and tobool(cfg.main.hospital) then
-        local lt = oreLib.lowerGameText(text)
-        if oreLib.isHospitalNotice(lt) and (ui.autoroute.v or ui.automine.v) then
-            local hx, hy, hz = getCharCoordinates(PLAYER_PED)
-            if not oreLib.inMine(hx, hy, hz) then
-                oreLib.hosp.disable('hospital', 'ѕолучено сообщение о госпитализации')
-            end
-        end
-    end
     if type(text) == 'string' and (ui.autoroute.v or ui.automine.v) then
-        local lt2 = oreLib.lowerGameText(text)
-        if osclock() - oreLib.lastDigAttempt < 4 and oreLib.isMissingToolNotice(lt2) then
+        local notice = oreLib.noticeText(text)
+        local admin = oreLib.adminNotice(notice)
+        if admin == 'freeze' then
+            oreLib.adminStop('admin_freeze', text)
+        elseif admin == 'spec' then
+            oreLib.adminStop('admin_spec', text)
+        elseif tobool(cfg.main.hospital) and oreLib.isHospitalNotice(notice) then
+            local hx, hy, hz = getCharCoordinates(PLAYER_PED)
+            if isCharDead(PLAYER_PED) or (not oreLib.inMine(hx, hy, hz) and oreLib.hosp.isPos(hx, hy, hz)) then
+                oreLib.hosp.disable('hospital', 'ѕодтверждена госпитализаци€')
+            else
+                oreLib.log('[HOSPITAL] уведомление без подтверждени€ по состо€нию игрока: ' .. text)
+            end
+        elseif osclock() - oreLib.lastDigAttempt < 4 and oreLib.isMissingToolNotice(notice) then
             oreLib.log('[NOTOOL] ' .. text)
             oreLib.hosp.disable('missing_tool', 'Ќет кирки дл€ добычи (купите у Ћари)')
             return
