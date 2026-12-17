@@ -849,11 +849,6 @@ function oreLib.playerUnsteady()
         or isCharPlayingAnim(PLAYER_PED, 'KO_skid_back')
 end
 
-function oreLib.digInterrupted(distance, lastAnimationAt, now)
-    if distance > 3.5 then return 'displaced' end
-    if lastAnimationAt and now - lastAnimationAt >= 0.7 then return 'animation_interrupted' end
-end
-
 local function freshOreScan()
     return oreLib.scan.ok and oreLib.scan.lastOkAt > 0 and osclock() - oreLib.scan.lastOkAt < 2.0
 end
@@ -1849,10 +1844,14 @@ function main()
     end)
     -- Auto-Mine Thread
     lua_thread.create(function()
-        local lastMine = 0
+        local lastMine, lastAnimationAt = 0, -math.huge
         while true do
             wait(50)
-            if freshOreScan() and ui.automine.v and not ui.autoroute.v and not ui.bot_paused
+            local now = osclock()
+            if ui.automine.v and not ui.autoroute.v and isCharPlayingAnim(PLAYER_PED, 'BOMBER_plant') then
+                lastAnimationAt = now
+            end
+            if now - lastAnimationAt >= 2.5 and freshOreScan() and ui.automine.v and not ui.autoroute.v and not ui.bot_paused
                 and not isCharDead(PLAYER_PED) and not isCharInAnyCar(PLAYER_PED)
                 and not oreLib.playerUnsteady() and not sampIsChatInputActive()
                 and not sampIsDialogActive() and not isPauseMenuActive() then
@@ -1876,7 +1875,6 @@ function main()
                         end
                     end
                 end
-                local now     = osclock()
                 local trigger = near and (now - lastMine) > 1.2
                 local sx, sy, sz = getCharVelocity(PLAYER_PED)
                 local speed      = sqrt(sx*sx + sy*sy)
@@ -2138,69 +2136,108 @@ function main()
             end
             stopMoving()
         end
-        -- —редн€€ длительность успешной добычи (по замерам): нужна дл€ порога ЂALT не срабатываетї.
-        -- ≈сли добыча идЄт, руда исчезает за ~7-25 с (зависит от кирки), поэтому порог = 1.5*среднее + 1.5 с
-        -- (минимум 4 с), а не жЄсткие 4 с Ч иначе шаг назад делалс€ бы при каждой нормальной добыче.
         local mineDurEst = 0
-        local function waitAndMine(tgtKey)
-            local t = osclock()
-            local altT = 0
-            local altGap = tonumber(cfg.adv.alt_gap) or 0.6
-            if altGap < 0.25 then altGap = 0.25 end
-            local td = oreDB[tgtKey]
-            if td then oreLib.log(sfmt('[MINE] start (%.1f,%.1f,%.1f)', td.x, td.y, td.z)) end
-            local stallT = mineDurEst > 0 and (mineDurEst * 1.5 + 1.5) or 8.0
-            if stallT < 4.0 then stallT = 4.0 end
-            local lastAnimationAt
-            local attemptT = osclock()
+        local function mineAt(tgtKey, td, attempt)
+            local started = osclock()
+            local attemptT, altT = started, -math.huge
+            local altGap = math.max(0.25, tonumber(cfg.adv.alt_gap) or 0.6)
+            local stallT = mineDurEst > 0 and math.min(15, math.max(4, mineDurEst * 0.5)) or 8
+            local lastAnimationAt, animationStartedAt, absentSince, staleSince
             local repositions = 0
-            while routeAllowed() and freshOreScan() and oreDB[tgtKey] do
-                if oreDB[tgtKey].active ~= true then
-                    local dur = osclock() - t
-                    oreLib.log(sfmt('[MINE] done in %.1fs', dur))
-                    if dur >= 0.8 and dur < 200.0 then
-                        mineDurEst = (mineDurEst > 0) and (mineDurEst * 0.6 + dur * 0.4) or dur
-                    end
-                    return
-                end
+            local settleTime = 2.5
+            stopMoving()
+
+            while routeAllowed() and oreDB[tgtKey] == td do
                 local now = osclock()
                 local px, py, pz = getCharCoordinates(PLAYER_PED)
-                local animating = isCharPlayingAnim(PLAYER_PED, 'BOMBER_plant')
-                if animating then lastAnimationAt = now end
                 local distance = getDist(px, py, pz, td.x, td.y, td.z)
-                local interruption = oreLib.playerUnsteady() and 'knockdown'
-                    or oreLib.digInterrupted(distance, lastAnimationAt, now)
-                stopMoving()
-                if interruption then
+                local animating = isCharPlayingAnim(PLAYER_PED, 'BOMBER_plant')
+                if animating then
+                    animationStartedAt = animationStartedAt or now
+                    attempt.hasStarted = true
+                    lastAnimationAt = now
+                end
+
+                if oreLib.playerUnsteady() or distance > 3.5 then
                     oreLib.releaseInput()
                     oreLib.recovery.untilAt = now + 1.0
                     routeBanned[tgtKey] = now + 4.0
-                    oreLib.log(sfmt('[RECOVERY] %s: цель %s, дистанци€ %.1f м', interruption, tgtKey, distance))
+                    oreLib.log(sfmt('[RECOVERY] перемещение или падение: цель %s, дистанци€ %.1f м', tgtKey, distance))
                     return
                 end
-                if not lastAnimationAt and repositions < 2 and now - attemptT > stallT then
-                    repositions = repositions + 1
-                    oreLib.log(sfmt('[MINE] добыча не идЄт %.1fс (порог %.1fс) Ч отходим назад и возвращаемс€ (попытка %d)', osclock() - attemptT, stallT, repositions))
-                    stepBackAndReturn(tgtKey)
-                    attemptT = osclock()
-                    altT = 0
-                elseif not lastAnimationAt and now - altT > altGap + math.random() * 0.25 then
-                    lastMineKey, lastMineT = tgtKey, now
-                    oreLib.lastDigAttempt = now
-                    setGameKeyState(21, 255)
-                    setVirtualKeyDown(18, true)
-                    wait(90 + math.random(0, 40))
-                    setVirtualKeyDown(18, false)
-                    setGameKeyState(21, 0)
-                    altT = osclock()
+                if attempt.rewardAt and not animating then
+                    local duration = attempt.rewardAt - (animationStartedAt or started)
+                    if duration >= 0.8 then
+                        mineDurEst = mineDurEst > 0 and (mineDurEst * 0.6 + duration * 0.4) or duration
+                    end
+                    routeBanned[tgtKey] = now + 4
+                    oreLib.log(sfmt('[MINE] награда подтверждена за %.1f с', now - started))
+                    return
+                end
+                if animating and now - animationStartedAt >= 120 then
+                    routeBanned[tgtKey] = now + 20
+                    oreLib.log('[MINE] анимаци€ не закончилась за 120 с')
+                    return
+                end
+
+                if not freshOreScan() then
+                    staleSince = staleSince or now
+                    if not animating and now - math.max(staleSince, lastAnimationAt or staleSince) >= 6 then
+                        oreLib.log('[MINE] скан не восстановилс€, возвращаюсь на маршрут')
+                        return
+                    end
+                else
+                    staleSince = nil
+                    absentSince = td.active ~= true and (absentSince or now) or nil
+                    if not animating then
+                        if absentSince then
+                            if now - math.max(absentSince, lastAnimationAt or absentSince) >= settleTime then
+                                routeBanned[tgtKey] = now + 4
+                                oreLib.log('[MINE] руда исчезла без подтверждЄнной награды')
+                                return
+                            end
+                        elseif lastAnimationAt then
+                            if now - lastAnimationAt >= settleTime then
+                                oreLib.recovery.untilAt = now + 1
+                                routeBanned[tgtKey] = now + 4
+                                oreLib.log('[RECOVERY] анимаци€ завершилась без сообщени€ о добыче')
+                                return
+                            end
+                        elseif now - attemptT >= stallT then
+                            if repositions >= 2 then
+                                routeBanned[tgtKey] = now + 20
+                                oreLib.log('[MINE] анимаци€ добычи не началась после повторных попыток')
+                                return
+                            end
+                            repositions = repositions + 1
+                            oreLib.log(sfmt('[MINE] добыча не началась, повторный подход %d', repositions))
+                            stepBackAndReturn(tgtKey)
+                            attemptT, altT = osclock(), -math.huge
+                        elseif now - altT > altGap + math.random() * 0.25 then
+                            attempt.hasStarted = true
+                            lastMineKey, lastMineT = tgtKey, now
+                            oreLib.lastDigAttempt = now
+                            setGameKeyState(21, 255)
+                            setVirtualKeyDown(18, true)
+                            wait(90 + math.random(0, 40))
+                            setVirtualKeyDown(18, false)
+                            setGameKeyState(21, 0)
+                            altT = osclock()
+                        end
+                    end
                 end
                 wait(80)
-                if (osclock() - t) > 35.0 then
-                    oreLib.log(sfmt('[MINE] timeout in %.1fs', osclock() - t))
-                    routeBanned[tgtKey] = osclock() + 20.0
-                    return
-                end
             end
+        end
+
+        local function waitAndMine(tgtKey)
+            local td = oreDB[tgtKey]
+            if not td then return end
+            local attempt = {key = tgtKey}
+            oreLib.mining = attempt
+            oreLib.log(sfmt('[MINE] start (%.1f,%.1f,%.1f)', td.x, td.y, td.z))
+            mineAt(tgtKey, td, attempt)
+            oreLib.mining = nil
         end
         -- ---- smooth route follower (look-ahead, never stops between dense points) ----
         local LOOKAHEAD = 7.0
@@ -2888,16 +2925,23 @@ function hook.onDisplayGameText(style, time, text)
     -- which ore did we just mine? prefer the bot's active mining target,
     -- else the ore we are standing right on (tight radius) -- avoids tagging the next ore
     local key
-    if lastMineKey and oreDB[lastMineKey] and (osclock() - lastMineT) < 6.0 then
-        key = lastMineKey
-    else
-        local px, py, pz = getCharCoordinates(PLAYER_PED)
-        local best, bd = nil, 1e9
+    local px, py, pz = getCharCoordinates(PLAYER_PED)
+    local attempt = oreLib.mining
+    local target = attempt and oreDB[attempt.key]
+    if target and attempt.hasStarted and getDist(px, py, pz, target.x, target.y, target.z) <= 3.5 then
+        key = attempt.key
+        attempt.rewardAt = attempt.rewardAt or osclock()
+    elseif lastMineKey and oreDB[lastMineKey] and (osclock() - lastMineT) < 6.0 then
+        local recent = oreDB[lastMineKey]
+        if getDist(px, py, pz, recent.x, recent.y, recent.z) <= 3.5 then key = lastMineKey end
+    end
+    if not key then
+        local best, bd = nil, 3.5
         for k, d in pairs(oreDB) do
             local dist = getDist(px, py, pz, d.x, d.y, d.z)
             if dist < bd then bd = dist; best = k end
         end
-        if best and bd < 3.5 then key = best end
+        key = best
     end
     if key and oreDB[key] then
         local spot = oreDB[key]
