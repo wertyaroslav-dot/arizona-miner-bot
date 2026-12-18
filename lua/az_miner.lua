@@ -1,6 +1,6 @@
 script_name('Arizona Miner')
 script_authors('ownedflow / adapted for python-bot project')
-script_version('3.2.2-lua')
+script_version('3.2.3-lua')
 local imgui    = require 'imgui'
 local encoding = require 'encoding'
 local inicfg   = require 'inicfg'
@@ -336,24 +336,34 @@ local COL_WARN = imgui.ImVec4(1.00, 0.65, 0.00, 1.00)
 local COL_DIM  = imgui.ImVec4(0.63, 0.69, 0.76, 1.00)
 local themeApplied = false
 local function applyTheme()
+    if imgui.SwitchContext then imgui.SwitchContext() end
     local s = imgui.GetStyle()
-    s.WindowRounding = 12
-    s.ChildRounding = 10
-    s.FrameRounding = 8
-    s.PopupRounding = 8
-    s.ScrollbarRounding = 10
-    s.GrabRounding = 8
-    s.WindowBorderSize = 1
-    s.FrameBorderSize = 0
-    s.WindowPadding = imgui.ImVec2(16, 14)
-    s.FramePadding = imgui.ImVec2(10, 6)
-    s.ItemSpacing = imgui.ImVec2(10, 8)
-    s.ItemInnerSpacing = imgui.ImVec2(8, 6)
-    s.ScrollbarSize = 12
-    s.GrabMinSize = 10
-    s.WindowTitleAlign = imgui.ImVec2(0.5, 0.5)
+    -- MoonImGui 1.53 and mimgui expose different style fields.
+    local function setStyle(name, value, legacyName)
+        local ok = pcall(function() s[name] = value end)
+        if not ok and legacyName then
+            pcall(function() s[legacyName] = value end)
+        end
+    end
+    setStyle('WindowRounding', 12)
+    setStyle('ChildRounding', 10, 'ChildWindowRounding')
+    setStyle('FrameRounding', 8)
+    setStyle('PopupRounding', 8)
+    setStyle('ScrollbarRounding', 10)
+    setStyle('GrabRounding', 8)
+    setStyle('WindowBorderSize', 1)
+    setStyle('FrameBorderSize', 0)
+    setStyle('WindowPadding', imgui.ImVec2(16, 14))
+    setStyle('FramePadding', imgui.ImVec2(10, 6))
+    setStyle('ItemSpacing', imgui.ImVec2(10, 8))
+    setStyle('ItemInnerSpacing', imgui.ImVec2(8, 6))
+    setStyle('ScrollbarSize', 12)
+    setStyle('GrabMinSize', 10)
+    setStyle('WindowTitleAlign', imgui.ImVec2(0.5, 0.5))
     local function C(name, r, g, b, a)
-        local id = imgui.Col[name]
+        local legacy = {ChildBg = 'ChildWindowBg', Separator = 'Column',
+            SeparatorHovered = 'ColumnHovered', SeparatorActive = 'ColumnActive'}
+        local id = imgui.Col[name] or (legacy[name] and imgui.Col[legacy[name]])
         if id ~= nil then
             s.Colors[id] = imgui.ImVec4(r, g, b, a)
         end
@@ -3523,7 +3533,7 @@ function main()
     oreLib.startScanning()
     oreLib.startNavigation()
     oreLib.startServices()
-    print('Arizona Miner 3.2.2: Loaded successfully (/miner, /mine)')
+    print('Arizona Miner 3.2.3: Loaded successfully (/miner, /mine)')
     oreLib.render()
 end
 function hook.onSetObjectMaterial(objectId, data)
