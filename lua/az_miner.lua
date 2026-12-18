@@ -1,6 +1,6 @@
 script_name('Arizona Miner')
 script_authors('ownedflow / adapted for python-bot project')
-script_version('3.2.1-lua')
+script_version('3.2.2-lua')
 local imgui    = require 'imgui'
 local encoding = require 'encoding'
 local inicfg   = require 'inicfg'
@@ -117,6 +117,14 @@ local cfgDefault = {
     }
 }
 local cfg = inicfg.load(cfgDefault, 'miner_v2')
+-- Older INIs may lack an entire section. Fill defaults before any UI or ore lookup.
+if type(cfg) ~= 'table' then cfg = {} end
+for section, defaults in pairs(cfgDefault) do
+    if type(cfg[section]) ~= 'table' then cfg[section] = {} end
+    for key, value in pairs(defaults) do
+        if cfg[section][key] == nil then cfg[section][key] = value end
+    end
+end
 -- inicfg can coerce values to numbers; force route fields to be strings (keep numeric names)
 if type(cfg.routes) ~= 'table' then cfg.routes = { list = '', active = '' } end
 cfg.routes.list   = (cfg.routes.list   ~= nil) and tostring(cfg.routes.list)   or ''
@@ -1244,7 +1252,14 @@ local food = {
 }
 
 function onReceivePacket(id, bs)
-    if id ~= 220 or not food.enabled.v then return end
+    if id ~= 220 or not food.enabled.v or food.packetUnavailable then return end
+    if not (raknetBitStreamGetReadOffset and raknetBitStreamSetReadOffset
+        and raknetBitStreamGetNumberOfUnreadBits and raknetBitStreamIgnoreBits
+        and raknetBitStreamReadInt8 and raknetBitStreamReadInt32 and raknetBitStreamReadString) then
+        food.packetUnavailable = true
+        print('[AutoEat] Satiety reader unavailable in this MoonLoader installation')
+        return
+    end
     local offset = raknetBitStreamGetReadOffset(bs)
     raknetBitStreamSetReadOffset(bs, 8)
     if raknetBitStreamGetNumberOfUnreadBits(bs) >= 72 and raknetBitStreamReadInt8(bs) == 17 then
@@ -3508,7 +3523,7 @@ function main()
     oreLib.startScanning()
     oreLib.startNavigation()
     oreLib.startServices()
-    print('Arizona Miner 3.2.1: Loaded successfully (/miner, /mine)')
+    print('Arizona Miner 3.2.2: Loaded successfully (/miner, /mine)')
     oreLib.render()
 end
 function hook.onSetObjectMaterial(objectId, data)
