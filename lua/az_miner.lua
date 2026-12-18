@@ -1,6 +1,6 @@
 script_name('Arizona Miner')
 script_authors('ownedflow / adapted for python-bot project')
-script_version('3.2.0-lua')
+script_version('3.2.1-lua')
 local imgui    = require 'imgui'
 local encoding = require 'encoding'
 local inicfg   = require 'inicfg'
@@ -110,7 +110,7 @@ local cfgDefault = {
         active = ''
     },
     auto = {
-        eat_enabled = false, eat_method = 1, eat_threshold = 1,
+        eat_enabled = false, eat_method = 1, lunch_key = 0, eat_threshold = 1,
         auto_respond = false,
         auto_respond_text = '',
         auto_respond_delay = 3
@@ -1234,9 +1234,10 @@ function sendRandomResponse()
 end
 local food = {
     enabled = imBool(tobool(cfg.auto.eat_enabled)),
-    method = imInt(mmin(6, mmax(1, tonumber(cfg.auto.eat_method) or 1))),
+    lunchKey = imInt(mmin(9, mmax(0, tonumber(cfg.auto.lunch_key) or 0))),
+    method = imInt(mmin(7, mmax(1, tonumber(cfg.auto.eat_method) or 1))),
     threshold = imInt(mmin(99, mmax(1, tonumber(cfg.auto.eat_threshold) or 1))),
-    names = {u8'Чипсы', u8'Рыба', u8'Оленина', u8'Мешок с мясом', u8'Холодильник', u8'Семейная квартира'},
+    names = {u8'Чипсы', u8'Рыба', u8'Оленина', u8'Мешок с мясом', u8'Холодильник', u8'Семейная квартира', u8'Комплексный обед'},
     commands = {'/cheeps', '/jfish', '/jmeat', '/meatbag'},
     dialogs = { [5] = {{7238,0},{174,1},{2431,2},{185,6}}, [6] = {{1825,6}} },
     nextAt = 0
@@ -1284,7 +1285,15 @@ function food.tick()
     if not food.value or food.value > food.threshold.v or now - food.at > 120
         or now < food.nextAt or sampIsDialogActive() then return end
     local method = food.method.v
+    if method == 7 and food.lunchKey.v == 0 then return end
     food.value, food.nextAt = nil, now + 4
+    if method == 7 then
+        local key = 0x30 + food.lunchKey.v
+        setVirtualKeyDown(key, true)
+        wait(100)
+        setVirtualKeyDown(key, false)
+        return
+    end
     if food.commands[method] then sampSendChat(food.commands[method]); return end
     food.sequence, food.step, food.deadline = food.dialogs[method], 1, now + 4
     if method == 5 then sampSendChat('/home')
@@ -1353,6 +1362,13 @@ function imgui.OnDrawFrame()
                 cfg.auto.eat_method = food.method.v
                 food.step = nil
                 saveCfg()
+            end
+            if food.method.v == 7 then
+                imgui.TextWrapped(u8'Назначьте обед на цифровую клавишу в игре. Восстанавливает 50 голода.')
+                if imgui.SliderInt(u8'Клавиша обеда (0 = выкл.)', food.lunchKey, 0, 9) then
+                    cfg.auto.lunch_key = food.lunchKey.v
+                    saveCfg()
+                end
             end
             if imgui.SliderInt(u8'Сытость (%)', food.threshold, 1, 99) then
                 cfg.auto.eat_threshold = food.threshold.v
@@ -3492,7 +3508,7 @@ function main()
     oreLib.startScanning()
     oreLib.startNavigation()
     oreLib.startServices()
-    print('Arizona Miner 3.2.0: Loaded successfully (/miner, /mine)')
+    print('Arizona Miner 3.2.1: Loaded successfully (/miner, /mine)')
     oreLib.render()
 end
 function hook.onSetObjectMaterial(objectId, data)
