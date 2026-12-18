@@ -65,6 +65,49 @@ class NavigationTests(unittest.TestCase):
             assert(alternate.indices[1] == 2 and alternate.indices[4] == 5)
         ''')
 
+    def test_fast_route_scores_match_detailed_paths(self) -> None:
+        self.run_lua(b'''
+            local route = {}
+            for i = 1, 24 do
+                local angle = (i - 1) * 2 * math.pi / 24
+                route[i] = {x=20*math.cos(angle), y=20*math.sin(angle), z=0}
+            end
+            for _, blocked in ipairs({{}, {[4]=100}, {[4]=100,[17]=100}}) do
+                local metrics = oreLib.nav.routeMetrics(route, blocked, 20)
+                for first = 1, #route do
+                    for last = 1, #route do
+                        if (blocked[first] or 0) <= 20 and (blocked[last] or 0) <= 20 then
+                            local detailed = oreLib.nav.routePath(route, first, last, blocked, 20)
+                            local fast, direction = oreLib.nav.routeCost(metrics, first, last)
+                            assert((detailed == nil) == (fast == nil), string.format("nil mismatch %d %d", first, last))
+                            if detailed then
+                                assert(math.abs(detailed.length - fast) < 0.00001, string.format("cost %d %d %.3f %.3f", first, last, detailed.length, fast))
+                            end
+                        end
+                    end
+                end
+            end
+        ''')
+
+    def test_return_trail_skips_unreachable_steps(self) -> None:
+        self.run_lua(b'''
+            local trail = {
+                {x=0,y=0,z=0}, {x=2,y=0,z=0},
+                {x=4,y=0,z=0}, {x=6,y=0,z=0}
+            }
+            local function safe(x,y,z,tx,ty,tz)
+                return tx < 6 and math.abs(tz-z) < 1
+            end
+            local step, cursor = oreLib.nav.findReturnStep(trail, #trail, 7,0,0, safe)
+            assert(step and step.x == 4 and cursor == 2)
+            step, cursor = oreLib.nav.findReturnStep(trail, cursor, 4,0,0, safe)
+            assert(step and step.x == 2 and cursor == 1)
+            step, cursor = oreLib.nav.findReturnStep(trail, cursor, 2,0,0, safe)
+            assert(step and step.x == 0 and cursor == 0)
+            step = oreLib.nav.findReturnStep(trail, cursor, 0,0,0, safe)
+            assert(step == nil)
+        ''')
+
     def test_same_floor_direct_and_separate_floor_rejected(self) -> None:
         self.run_lua(b'''
             local route = {{x=0,y=0,z=0}, {x=3,y=0,z=0}, {x=6,y=0,z=0}}
