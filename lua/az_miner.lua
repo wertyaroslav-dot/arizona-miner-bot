@@ -1,6 +1,6 @@
 script_name('Arizona Miner')
 script_authors('ownedflow / adapted for python-bot project')
-script_version('3.1.0-lua')
+script_version('3.1.1-lua')
 local imgui    = require 'imgui'
 local encoding = require 'encoding'
 local inicfg   = require 'inicfg'
@@ -2038,10 +2038,10 @@ function oreLib.nav.routeAnchors(route, x, y, z, reach, laneClear, blocked, now,
     return result
 end
 
-function oreLib.nav.planOre(route, px, py, pz, ore, laneClear, blocked, now, cachedEntries, metrics)
+function oreLib.nav.planOre(route, px, py, pz, ore, laneClear, blocked, now, cachedEntries, metrics, checkedDirect)
     local dx, dy = ore.x - px, ore.y - py
     local straight = math.sqrt(dx * dx + dy * dy)
-    if straight <= 10 and laneClear(px, py, pz, ore.x, ore.y, ore.z, false) then
+    if not checkedDirect and straight <= 20 and laneClear(px, py, pz, ore.x, ore.y, ore.z, false) then
         return {mode = 'direct', score = straight}
     end
     if #route == 0 then return nil end
@@ -2070,10 +2070,6 @@ function oreLib.nav.planOre(route, px, py, pz, ore, laneClear, blocked, now, cac
             end
         end
     end
-    if not best and straight <= 20
-        and laneClear(px, py, pz, ore.x, ore.y, ore.z, false) then
-        return {mode = 'direct', score = straight}
-    end
     return best
 end
 
@@ -2083,7 +2079,7 @@ function oreLib.nav.findReturnStep(trail, cursor, x, y, z, laneClear)
         cursor = cursor - 1
         local dx, dy, dz = x - step.x, y - step.y, z - step.z
         local distance = math.sqrt(dx * dx + dy * dy + dz * dz)
-        if distance >= 1 and distance <= 15
+        if distance > 2 and distance <= 15
             and laneClear(x, y, z, step.x, step.y, step.z, true) then
             return step, cursor
         end
@@ -2101,6 +2097,7 @@ function oreLib.startNavigation()
         local curAngle, tgtAngle, camActive = 0.0, 0.0, false
         local detourKey = nil
         local navBlocked = {}
+        local activeRoute = MINE_ROUTE
         local navBlockedVersion = 0
         local orePlanCache = {}
         local trail, recoveringRoute = {}, false
@@ -2124,7 +2121,7 @@ function oreLib.startNavigation()
                 and not sampIsDialogActive() and not isPauseMenuActive()
         end
         local function canNavigate()
-            return routeAllowed() and osclock() >= oreLib.recovery.untilAt and not oreLib.playerUnsteady()
+            return activeRoute == MINE_ROUTE and routeAllowed() and osclock() >= oreLib.recovery.untilAt and not oreLib.playerUnsteady()
         end
 
         local function setTargetAngle(a)
@@ -2323,16 +2320,20 @@ function oreLib.startNavigation()
                         -- Cap expensive raycasts per frame; rejected spots stay cached.
                         if newChecks >= 3 then break end
                         newChecks = newChecks + 1
-                        if not entries then
-                            entries = oreLib.nav.routeAnchors(MINE_ROUTE, px, py, pz, 10,
-                                laneClear, navBlocked, clk, true)
-                        end
-                        if not metrics then
-                            metrics = oreLib.nav.routeMetrics(MINE_ROUTE, navBlocked, clk)
+                        if item.distance <= 20 and laneClear(px, py, pz, d.x, d.y, d.z, false) then
+                            plan = {mode = 'direct', score = item.distance}
+                        else
+                            if not entries then
+                                entries = oreLib.nav.routeAnchors(MINE_ROUTE, px, py, pz, 10,
+                                    laneClear, navBlocked, clk, true)
+                            end
+                            if not metrics then
+                                metrics = oreLib.nav.routeMetrics(MINE_ROUTE, navBlocked, clk)
+                            end
+                            plan = oreLib.nav.planOre(MINE_ROUTE, px, py, pz, d,
+                                laneClear, navBlocked, clk, entries, metrics, item.distance <= 20)
                         end
                         oreLib.navStats.plans = oreLib.navStats.plans + 1
-                        plan = oreLib.nav.planOre(MINE_ROUTE, px, py, pz, d,
-                            laneClear, navBlocked, clk, entries, metrics)
                         orePlanCache[item.key] = {result = plan or false, ore = d,
                             route = MINE_ROUTE, version = navBlockedVersion, at = clk,
                             x = px, y = py, z = pz}
@@ -2428,6 +2429,8 @@ function oreLib.startNavigation()
                         reached = true
                         break
                     end
+                    if result == 'abort' then break end
+                    x, y, z = getCharCoordinates(PLAYER_PED)
                     navBlocked[anchor] = osclock() + 15
                     navBlockedVersion = navBlockedVersion + 1
                 end
@@ -2838,6 +2841,12 @@ function oreLib.startNavigation()
         -- ---- hybrid main loop ----
         local resync, wasActive = true, false
         while true do
+            if activeRoute ~= MINE_ROUTE then
+                activeRoute = MINE_ROUTE
+                navBlocked, orePlanCache, trail, forecastBlocked = {}, {}, {}, {}
+                plan, plannedRoute, holdUntil, avoidPoint = nil, nil, nil, nil
+                resync = true
+            end
             if canNavigate() then
                 local px, py, pz = getCharCoordinates(PLAYER_PED)
                 if not wasActive then resync = true; wasActive = true; syncCamAngle() end
@@ -3401,7 +3410,7 @@ function main()
     oreLib.startScanning()
     oreLib.startNavigation()
     oreLib.startServices()
-    print('Arizona Miner 3.1.0: Loaded successfully (/miner, /mine)')
+    print('Arizona Miner 3.1.1: Loaded successfully (/miner, /mine)')
     oreLib.render()
 end
 function hook.onSetObjectMaterial(objectId, data)

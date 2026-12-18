@@ -89,6 +89,15 @@ class NavigationTests(unittest.TestCase):
             end
         ''')
 
+    def test_clear_direct_lane_with_and_without_route(self) -> None:
+        self.run_lua(b'''
+            local ore = {x=16,y=0,z=0}
+            for _, route in ipairs({{}, {{x=0,y=0,z=0},{x=8,y=0,z=0},{x=16,y=0,z=0}}}) do
+                local plan = oreLib.nav.planOre(route,0,0,0,ore,function() return true end,{},0)
+                assert(plan and plan.mode == 'direct' and plan.score == 16)
+            end
+        ''')
+
     def test_return_trail_skips_unreachable_steps(self) -> None:
         self.run_lua(b'''
             local trail = {
@@ -100,9 +109,9 @@ class NavigationTests(unittest.TestCase):
             end
             local step, cursor = oreLib.nav.findReturnStep(trail, #trail, 7,0,0, safe)
             assert(step and step.x == 4 and cursor == 2)
-            step, cursor = oreLib.nav.findReturnStep(trail, cursor, 4,0,0, safe)
+            step, cursor = oreLib.nav.findReturnStep(trail, cursor, 4.5,0,0, safe)
             assert(step and step.x == 2 and cursor == 1)
-            step, cursor = oreLib.nav.findReturnStep(trail, cursor, 2,0,0, safe)
+            step, cursor = oreLib.nav.findReturnStep(trail, cursor, 2.5,0,0, safe)
             assert(step and step.x == 0 and cursor == 0)
             step = oreLib.nav.findReturnStep(trail, cursor, 0,0,0, safe)
             assert(step == nil)
