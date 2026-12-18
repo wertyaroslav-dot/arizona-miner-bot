@@ -1,6 +1,6 @@
 script_name('Arizona Miner')
 script_authors('ownedflow / adapted for python-bot project')
-script_version('3.2.3-lua')
+script_version('3.2.4-lua')
 local imgui    = require 'imgui'
 local encoding = require 'encoding'
 local inicfg   = require 'inicfg'
@@ -1262,7 +1262,7 @@ local food = {
 }
 
 function onReceivePacket(id, bs)
-    if id ~= 220 or not food.enabled.v or food.packetUnavailable then return end
+    if id ~= 220 or food.packetUnavailable then return end
     if not (raknetBitStreamGetReadOffset and raknetBitStreamSetReadOffset
         and raknetBitStreamGetNumberOfUnreadBits and raknetBitStreamIgnoreBits
         and raknetBitStreamReadInt8 and raknetBitStreamReadInt32 and raknetBitStreamReadString) then
@@ -1286,10 +1286,11 @@ end
 
 function food.tick()
     local now = osclock()
-    if not food.enabled.v or sampGetGamestate() ~= 3 then
+    if sampGetGamestate() ~= 3 then
         food.value, food.step = nil, nil
         return
     end
+    if not food.enabled.v then food.step = nil; return end
     if ui.bot_paused or oreLib.stop.reason or oreLib.mining or isCharDead(PLAYER_PED)
         or isCharPlayingAnim(PLAYER_PED, 'BOMBER_plant') or sampIsChatInputActive()
         or isPauseMenuActive() or ui.window.v then
@@ -1307,11 +1308,12 @@ function food.tick()
         food.deadline = now + 4
         return
     end
-    if not food.value or food.value > food.threshold.v or now - food.at > 120
+    if not food.value or food.value > food.threshold.v or now - food.at > 600
         or now < food.nextAt or sampIsDialogActive() then return end
     local method = food.method.v
     if method == 7 and food.lunchKey.v == 0 then return end
-    food.value, food.nextAt = nil, now + 4
+    food.value, food.nextAt = nil, now + 8
+    oreLib.log('[FOOD] attempt: ' .. tostring(method))
     if method == 7 then
         local key = 0x30 + food.lunchKey.v
         setVirtualKeyDown(key, true)
@@ -1378,10 +1380,17 @@ function imgui.OnDrawFrame()
         -- ===== Основное =====
         if uiToggle(u8'Автоеда', food.enabled) then
             cfg.auto.eat_enabled = food.enabled.v
-            food.value, food.step = nil, nil
+            food.step = nil
             saveCfg()
         end
         if food.enabled.v then
+            if food.packetUnavailable then
+                imgui.TextWrapped(u8'Автоеда: недоступно чтение сытости. Проверьте moonloader.log.')
+            elseif food.value then
+                imgui.Text(sfmt(u8'Сытость: %d%% (порог %d%%)', food.value, food.threshold.v))
+            else
+                imgui.TextWrapped(u8'Автоеда: ожидаю обновление сытости от HUD.')
+            end
             if imgui.Button(u8'Еда: ' .. food.names[food.method.v]) then
                 food.method.v = food.method.v % #food.names + 1
                 cfg.auto.eat_method = food.method.v
@@ -3533,7 +3542,7 @@ function main()
     oreLib.startScanning()
     oreLib.startNavigation()
     oreLib.startServices()
-    print('Arizona Miner 3.2.3: Loaded successfully (/miner, /mine)')
+    print('Arizona Miner 3.2.4: Loaded successfully (/miner, /mine)')
     oreLib.render()
 end
 function hook.onSetObjectMaterial(objectId, data)
