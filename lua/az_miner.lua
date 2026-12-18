@@ -1,6 +1,6 @@
 script_name('Arizona Miner')
 script_authors('ownedflow / adapted for python-bot project')
-script_version('3.1.1-lua')
+script_version('3.2.0-lua')
 local imgui    = require 'imgui'
 local encoding = require 'encoding'
 local inicfg   = require 'inicfg'
@@ -110,6 +110,7 @@ local cfgDefault = {
         active = ''
     },
     auto = {
+        eat_enabled = false, eat_method = 1, eat_threshold = 1,
         auto_respond = false,
         auto_respond_text = '',
         auto_respond_delay = 3
@@ -1231,6 +1232,69 @@ function sendRandomResponse()
         lastAutoRespondTime = osclock()
     end
 end
+local food = {
+    enabled = imBool(tobool(cfg.auto.eat_enabled)),
+    method = imInt(mmin(6, mmax(1, tonumber(cfg.auto.eat_method) or 1))),
+    threshold = imInt(mmin(99, mmax(1, tonumber(cfg.auto.eat_threshold) or 1))),
+    names = {u8'Чипсы', u8'Рыба', u8'Оленина', u8'Мешок с мясом', u8'Холодильник', u8'Семейная квартира'},
+    commands = {'/cheeps', '/jfish', '/jmeat', '/meatbag'},
+    dialogs = { [5] = {{7238,0},{174,1},{2431,2},{185,6}}, [6] = {{1825,6}} },
+    nextAt = 0
+}
+
+function onReceivePacket(id, bs)
+    if id ~= 220 or not food.enabled.v then return end
+    local offset = raknetBitStreamGetReadOffset(bs)
+    raknetBitStreamSetReadOffset(bs, 8)
+    if raknetBitStreamGetNumberOfUnreadBits(bs) >= 72 and raknetBitStreamReadInt8(bs) == 17 then
+        raknetBitStreamIgnoreBits(bs, 32)
+        local length = raknetBitStreamReadInt32(bs)
+        if length > 0 and length < 10000 and length * 8 <= raknetBitStreamGetNumberOfUnreadBits(bs) then
+            local message = raknetBitStreamReadString(bs, length)
+            local value = tonumber(message:match("event%.arizonahud%.playerSatiety'%s*,%s*`%[(%d+)%]`"))
+            if value and value <= 100 then food.value, food.at = value, osclock() end
+        end
+    end
+    raknetBitStreamSetReadOffset(bs, offset)
+end
+
+function food.tick()
+    local now = osclock()
+    if not food.enabled.v or sampGetGamestate() ~= 3 then
+        food.value, food.step = nil, nil
+        return
+    end
+    if ui.bot_paused or oreLib.stop.reason or oreLib.mining or isCharDead(PLAYER_PED)
+        or isCharPlayingAnim(PLAYER_PED, 'BOMBER_plant') or sampIsChatInputActive()
+        or isPauseMenuActive() or ui.window.v then
+        food.step = nil
+        return
+    end
+    if food.step then
+        if now > food.deadline then food.step = nil; return end
+        if not sampIsDialogActive() then return end
+        local step = food.sequence[food.step]
+        local id = sampGetCurrentDialogId()
+        if id ~= step[1] then return end
+        sampSendDialogResponse(id, 1, step[2], '')
+        food.step = food.sequence[food.step + 1] and food.step + 1 or nil
+        food.deadline = now + 4
+        return
+    end
+    if not food.value or food.value > food.threshold.v or now - food.at > 120
+        or now < food.nextAt or sampIsDialogActive() then return end
+    local method = food.method.v
+    food.value, food.nextAt = nil, now + 4
+    if food.commands[method] then sampSendChat(food.commands[method]); return end
+    food.sequence, food.step, food.deadline = food.dialogs[method], 1, now + 4
+    if method == 5 then sampSendChat('/home')
+    else
+        setGameKeyState(21, 255)
+        wait(100)
+        setGameKeyState(21, 0)
+    end
+end
+
 function imgui.OnDrawFrame()
     if not ui.window.v then return end
     if not themeApplied then themeApplied = true; applyTheme() end
@@ -1278,6 +1342,23 @@ function imgui.OnDrawFrame()
     -- ===== Tab Content =====
     if activeTab == 1 then
         -- ===== Основное =====
+        if uiToggle(u8'Автоеда', food.enabled) then
+            cfg.auto.eat_enabled = food.enabled.v
+            food.value, food.step = nil, nil
+            saveCfg()
+        end
+        if food.enabled.v then
+            if imgui.Button(u8'Еда: ' .. food.names[food.method.v]) then
+                food.method.v = food.method.v % #food.names + 1
+                cfg.auto.eat_method = food.method.v
+                food.step = nil
+                saveCfg()
+            end
+            if imgui.SliderInt(u8'Сытость (%)', food.threshold, 1, 99) then
+                cfg.auto.eat_threshold = food.threshold.v
+                saveCfg()
+            end
+        end
         if uiToggle(u8'Бег CJ', ui.cjrun)                    then cfg.main.cjrun     = ui.cjrun.v;     saveCfg() end
         if uiToggle(u8'Бесконечный бег', ui.infrun)          then cfg.main.infrun    = ui.infrun.v;    saveCfg() end
         if uiToggle(u8'Прерывать анимацию падения', ui.antifail)           then cfg.main.antifail  = ui.antifail.v;  saveCfg() end
@@ -1910,7 +1991,7 @@ function oreLib.startScanning()
             if ui.automine.v and not ui.autoroute.v and isCharPlayingAnim(PLAYER_PED, 'BOMBER_plant') then
                 lastAnimationAt = now
             end
-            if now - lastAnimationAt >= 2.5 and freshOreScan() and ui.automine.v and not ui.autoroute.v and not ui.bot_paused
+            if not food.step and now - lastAnimationAt >= 2.5 and freshOreScan() and ui.automine.v and not ui.autoroute.v and not ui.bot_paused
                 and not isCharDead(PLAYER_PED) and not isCharInAnyCar(PLAYER_PED)
                 and not oreLib.playerUnsteady() and not sampIsChatInputActive()
                 and not sampIsDialogActive() and not isPauseMenuActive() then
@@ -2116,7 +2197,7 @@ function oreLib.startNavigation()
             end
         end
         local function routeAllowed()
-            return ui.autoroute.v and not ui.bot_paused and not isCharDead(PLAYER_PED)
+            return ui.autoroute.v and not food.step and not ui.bot_paused and not isCharDead(PLAYER_PED)
                 and not isCharInAnyCar(PLAYER_PED) and not sampIsChatInputActive()
                 and not sampIsDialogActive() and not isPauseMenuActive()
         end
@@ -2955,6 +3036,7 @@ function oreLib.startServices()
     lua_thread.create(function()
         while true do
             wait(300)
+            food.tick()
             if recording and not isCharDead(PLAYER_PED) then
                 local x, y, z = getCharCoordinates(PLAYER_PED)
                 local n = #recRoute
@@ -3410,7 +3492,7 @@ function main()
     oreLib.startScanning()
     oreLib.startNavigation()
     oreLib.startServices()
-    print('Arizona Miner 3.1.1: Loaded successfully (/miner, /mine)')
+    print('Arizona Miner 3.2.0: Loaded successfully (/miner, /mine)')
     oreLib.render()
 end
 function hook.onSetObjectMaterial(objectId, data)
