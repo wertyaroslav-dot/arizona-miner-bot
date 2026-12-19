@@ -1,6 +1,6 @@
 script_name('Arizona Miner')
 script_authors('ownedflow / adapted for python-bot project')
-script_version('3.3.8-lua')
+script_version('3.3.9-lua')
 local imgui    = require 'imgui'
 local encoding = require 'encoding'
 local inicfg   = require 'inicfg'
@@ -313,27 +313,20 @@ local autoRespondCooldown = cfg.auto.auto_respond_delay or 3
 -- ============================================================
 -- UI: neon theme + custom widgets (tabs, toggle switches)
 -- ============================================================
-local activeTab = 1
+local activeTab = 3
 local TABS = {
-    u8'Основное',
-    u8'ESP',
-    u8'Бот',
-    u8'База',
-    u8'Спавн',
-    u8'Доход',
-    u8'Маршруты',
-    u8'Авто-ответ'
+    u8'Персонаж', u8'Подсветка', u8'Добыча', u8'База руды',
+    u8'Таймеры', u8'Доход', u8'Маршруты', u8'Автоответ'
 }
-local NEON1    = imgui.ImVec4(0.47, 0.83, 1.00, 1.00)  -- cyan accent
-local NEON2    = imgui.ImVec4(0.67, 0.78, 0.97, 1.00)  -- purple accent
-local NEON3    = imgui.ImVec4(0.00, 1.00, 0.72, 1.00)  -- emerald
-local COL_ON   = imgui.ImVec4(0.00, 0.72, 0.92, 1.00)
-local COL_ONH  = imgui.ImVec4(0.05, 0.85, 1.00, 1.00)
-local COL_OFF  = imgui.ImVec4(0.12, 0.14, 0.19, 1.00)
-local COL_OFFH = imgui.ImVec4(0.18, 0.21, 0.28, 1.00)
-local COL_OK   = imgui.ImVec4(0.20, 1.00, 0.55, 1.00)
-local COL_WARN = imgui.ImVec4(1.00, 0.65, 0.00, 1.00)
-local COL_DIM  = imgui.ImVec4(0.63, 0.69, 0.76, 1.00)
+local COL_MINT    = imgui.ImVec4(0.45,0.93,0.81,1)
+local COL_AMBER    = imgui.ImVec4(0.99,0.79,0.48,1)
+local COL_ON   = imgui.ImVec4(0.10,0.36,0.32,1)
+local COL_ONH  = imgui.ImVec4(0.13,0.44,0.39,1)
+local COL_OFF  = imgui.ImVec4(0.16,0.19,0.24,1)
+local COL_OFFH = imgui.ImVec4(0.22,0.26,0.32,1)
+local COL_OK   = COL_MINT
+local COL_WARN = COL_AMBER
+local COL_DIM  = imgui.ImVec4(0.68,0.74,0.81,1)
 local themeApplied = false
 local function applyTheme()
     if imgui.SwitchContext then imgui.SwitchContext() end
@@ -363,45 +356,48 @@ local function applyTheme()
     local function C(name, r, g, b, a)
         local legacy = {ChildBg = 'ChildWindowBg', Separator = 'Column',
             SeparatorHovered = 'ColumnHovered', SeparatorActive = 'ColumnActive'}
-        local id = imgui.Col[name] or (legacy[name] and imgui.Col[legacy[name]])
-        if id ~= nil then
-            s.Colors[id] = imgui.ImVec4(r, g, b, a)
+        local ok, id = pcall(function() return imgui.Col[name] end)
+        if (not ok or id == nil) and legacy[name] then
+            ok, id = pcall(function() return imgui.Col[legacy[name]] end)
+        end
+        if ok and id ~= nil then
+            pcall(function() s.Colors[id] = imgui.ImVec4(r,g,b,a) end)
         end
     end
     C('Text',                0.92, 0.96, 0.99, 1.00)
     C('TextDisabled',        0.40, 0.48, 0.56, 1.00)
     C('WindowBg',            0.045,0.065,0.090,0.98)
-    C('ChildBg',             0.045,0.055,0.080,0.60)
+    C('ChildBg',             0.080,0.105,0.140,1.00)
     C('PopupBg',             0.040,0.050,0.075,0.98)
-    C('Border',              0.05, 0.85, 1.00, 0.18)
+    C('Border',              0.35, 0.85, 0.73, 0.18)
     C('BorderShadow',        0.00, 0.00, 0.00, 0.00)
     C('FrameBg',             0.08, 0.10, 0.15, 1.00)
     C('FrameBgHovered',      0.10, 0.18, 0.26, 1.00)
-    C('FrameBgActive',       0.05, 0.85, 1.00, 0.25)
+    C('FrameBgActive',       0.35, 0.85, 0.73, 0.25)
     C('TitleBg',             0.025,0.030,0.050,1.00)
-    C('TitleBgActive',       0.09, 0.16, 0.23, 1.00)
+    C('TitleBgActive',       0.08, 0.12, 0.16, 1.00)
     C('TitleBgCollapsed',    0.025,0.030,0.050,0.75)
     C('Button',              0.08, 0.12, 0.18, 1.00)
-    C('ButtonHovered',       0.05, 0.55, 0.85, 0.45)
-    C('ButtonActive',        0.05, 0.85, 1.00, 0.60)
+    C('ButtonHovered',       0.17, 0.48, 0.43, 0.45)
+    C('ButtonActive',        0.35, 0.85, 0.73, 0.60)
     C('Header',              0.08, 0.14, 0.20, 1.00)
-    C('HeaderHovered',       0.05, 0.85, 1.00, 0.25)
-    C('HeaderActive',        0.05, 0.85, 1.00, 0.40)
-    C('CheckMark',           0.05, 0.92, 1.00, 1.00)
-    C('SliderGrab',          0.05, 0.85, 1.00, 0.85)
-    C('SliderGrabActive',    0.61, 0.35, 1.00, 1.00)
-    C('Separator',           0.05, 0.85, 1.00, 0.15)
-    C('SeparatorHovered',    0.05, 0.85, 1.00, 0.50)
-    C('SeparatorActive',     0.61, 0.35, 1.00, 0.80)
+    C('HeaderHovered',       0.35, 0.85, 0.73, 0.25)
+    C('HeaderActive',        0.35, 0.85, 0.73, 0.40)
+    C('CheckMark',           0.46, 0.93, 0.80, 1.00)
+    C('SliderGrab',          0.35, 0.85, 0.73, 0.85)
+    C('SliderGrabActive',    0.28, 0.78, 0.67, 1.00)
+    C('Separator',           0.35, 0.85, 0.73, 0.15)
+    C('SeparatorHovered',    0.35, 0.85, 0.73, 0.50)
+    C('SeparatorActive',     0.28, 0.78, 0.67, 0.80)
     C('ScrollbarBg',         0.020,0.025,0.045,0.60)
     C('ScrollbarGrab',       0.08, 0.14, 0.20, 1.00)
-    C('ScrollbarGrabHovered',0.05, 0.85, 1.00, 0.35)
-    C('ScrollbarGrabActive', 0.61, 0.35, 1.00, 0.80)
-    C('PlotHistogram',       0.05, 0.85, 1.00, 1.00)
-    C('PlotHistogramHovered',0.61, 0.35, 1.00, 1.00)
+    C('ScrollbarGrabHovered',0.35, 0.85, 0.73, 0.35)
+    C('ScrollbarGrabActive', 0.28, 0.78, 0.67, 0.80)
+    C('PlotHistogram',       0.35, 0.85, 0.73, 1.00)
+    C('PlotHistogramHovered',0.28, 0.78, 0.67, 1.00)
     C('Tab',                 0.08, 0.12, 0.18, 1.00)
-    C('TabHovered',          0.05, 0.55, 0.85, 0.45)
-    C('TabActive',           0.61, 0.35, 1.00, 0.80)
+    C('TabHovered',          0.17, 0.48, 0.43, 0.45)
+    C('TabActive',           0.28, 0.78, 0.67, 0.80)
 end
 -- ON/OFF pill toggle: colored button + label. Returns true when toggled.
 -- Premium ON/OFF pill toggle with glow
@@ -409,53 +405,41 @@ local function uiToggle(label, var)
     local on = var.v
     local btnCol   = on and COL_ON  or COL_OFF
     local btnHover = on and COL_ONH or COL_OFFH
-    local textLbl  = on and u8'  ON  ' or u8'  OFF '
+    local textLbl  = on and u8'Вкл' or u8'Выкл'
     imgui.PushStyleColor(imgui.Col.Button,        btnCol)
     imgui.PushStyleColor(imgui.Col.ButtonHovered, btnHover)
     imgui.PushStyleColor(imgui.Col.ButtonActive,  btnHover)
     imgui.PushStyleVar(imgui.StyleVar.FrameRounding, 12)
-    local clicked = imgui.Button(textLbl .. '##' .. label, imgui.ImVec2(64, 26))
+    local clicked = imgui.Button(textLbl .. '##' .. label, imgui.ImVec2(60, 26))
     imgui.PopStyleVar()
     imgui.PopStyleColor(3)
     imgui.SameLine()
     if on then
-        imgui.TextColored(NEON1, label)
+        imgui.TextColored(COL_MINT, label)
     else
         imgui.TextColored(COL_DIM, label)
     end
     if clicked then var.v = not var.v end
     return clicked
 end
--- Row of tab buttons; active tab highlighted with the purple accent.
--- Premium pill-style tab bar
-local function drawTabs()
-    local windowW = imgui.GetWindowWidth()
-    local tabCount = #TABS
-    local padding = 4
-    local availW = windowW - 32
-    local columns = math.min(tabCount, 4)
-    local tabW = floor((availW - padding * (columns - 1)) / columns)
-    if tabW < 45 then tabW = 45 end
-    imgui.PushStyleVar(imgui.StyleVar.FrameRounding, 8)
-    imgui.PushStyleVar(imgui.StyleVar.ItemSpacing, imgui.ImVec2(padding, 8))
-    for i = 1, tabCount do
-        if i > 1 and (i - 1) % columns ~= 0 then imgui.SameLine() end
-        local sel = (activeTab == i)
-        if sel then
-            imgui.PushStyleColor(imgui.Col.Button,        imgui.ImVec4(0.14, 0.34, 0.52, 1.00))
-            imgui.PushStyleColor(imgui.Col.ButtonHovered, imgui.ImVec4(0.18, 0.40, 0.60, 1.00))
-            imgui.PushStyleColor(imgui.Col.ButtonActive,  imgui.ImVec4(0.20, 0.45, 0.67, 1.00))
-            imgui.PushStyleColor(imgui.Col.Text,          imgui.ImVec4(1.00, 1.00, 1.00, 1.00))
-        else
-            imgui.PushStyleColor(imgui.Col.Button,        imgui.ImVec4(0.06, 0.08, 0.12, 1.00))
-            imgui.PushStyleColor(imgui.Col.ButtonHovered, imgui.ImVec4(0.10, 0.14, 0.22, 1.00))
-            imgui.PushStyleColor(imgui.Col.ButtonActive,  imgui.ImVec4(0.14, 0.18, 0.28, 1.00))
-            imgui.PushStyleColor(imgui.Col.Text,          imgui.ImVec4(0.50, 0.55, 0.65, 1.00))
+local function drawTabs(sidebar, width)
+    local order = {3,1,2,7,4,5,6,8}
+    local cols = sidebar and 1 or (width >= 475 and 4 or 2)
+    local size = imgui.ImVec2(floor((width - 6*(cols-1))/cols), sidebar and 34 or 28)
+    imgui.PushStyleVar(imgui.StyleVar.ItemSpacing, imgui.ImVec2(6,6))
+    for pos,i in ipairs(order) do
+        if (pos-1)%cols ~= 0 then imgui.SameLine() end
+        if sidebar and (pos == 1 or pos == 5) then
+            imgui.TextColored(COL_DIM, pos == 1 and u8'УПРАВЛЕНИЕ' or u8'ДАННЫЕ И ЧАТ')
         end
-        if imgui.Button(TABS[i] .. '##tab' .. i, imgui.ImVec2(tabW, 30)) then activeTab = i end
-        imgui.PopStyleColor(4)
+        local selected = activeTab == i
+        imgui.PushStyleColor(imgui.Col.Button, selected and COL_ON or COL_OFF)
+        imgui.PushStyleColor(imgui.Col.ButtonHovered, selected and COL_ONH or COL_OFFH)
+        imgui.PushStyleColor(imgui.Col.Text, selected and COL_MINT or COL_DIM)
+        if imgui.Button(TABS[i] .. '##tab' .. i, size) then activeTab = i end
+        imgui.PopStyleColor(3)
     end
-    imgui.PopStyleVar(2)
+    imgui.PopStyleVar()
 end
 -- Database
 local oreDB          = {}
@@ -1340,49 +1324,105 @@ function food.tick()
     end
 end
 
+function oreLib.setSession(on)
+    ui.autoroute.v = on; ui.automine.v = on
+    cfg.adv.autoroute = on; cfg.main.automine = on; saveCfg()
+    oreLib.recovery.untilAt = 0
+    if on then
+        oreLib.lastDigAttempt = -math.huge
+        ui.bot_paused = false
+        oreLib.stop.reason = nil; oreLib.stop.at = 0; oreLib.stop.detail = nil
+    else
+        oreLib.releaseInput()
+    end
+    if on then
+        sampAddChatMessage(u8:decode(u8'{00FF00}[Miner] Шахта ВКЛ: бег по кругу + авто-ALT. /bot - пауза, /miner - меню.'), -1)
+    else
+        sampAddChatMessage(u8:decode(u8'{FFAA00}[Miner] Шахта ВЫКЛ.'), -1)
+    end
+end
+
+function oreLib.sessionHeader(width, panels)
+    local running = ui.autoroute.v or ui.automine.v
+    local paused = running and ui.bot_paused
+    local status = not running and u8'Остановлен' or (paused and u8'Пауза' or u8'Работает')
+    imgui.PushStyleColor(imgui.Col.Button, running and imgui.ImVec4(0.48,0.18,0.22,1) or COL_ON)
+    imgui.PushStyleColor(imgui.Col.ButtonHovered, running and imgui.ImVec4(0.60,0.23,0.28,1) or COL_ONH)
+    if imgui.Button((running and u8'Остановить' or u8'Запустить') .. '##power',imgui.ImVec2(120,32)) then
+        oreLib.setSession(not running)
+    end
+    imgui.PopStyleColor(2)
+    if running then
+        imgui.SameLine()
+        if imgui.Button(paused and u8'Продолжить##session' or u8'Пауза##session',imgui.ImVec2(110,32)) then
+            ui.bot_paused = not ui.bot_paused
+            if ui.bot_paused then oreLib.releaseInput() end
+        end
+    end
+    if width >= 390 then imgui.SameLine() end
+    imgui.TextColored(paused and COL_WARN or (running and COL_OK or COL_DIM),status)
+    if width >= 590 then
+        local t = floor(osclock()-sessionStart)
+        imgui.SameLine()
+        imgui.TextColored(COL_DIM,sfmt(u8'Сессия  %02d:%02d:%02d',floor(t/3600),floor(t/60)%60,t%60))
+    end
+    local stats, patrol = oreLib.summary, oreLib.patrol
+    local total = 0
+    for i=0,5 do total = total + (_G.minedStats[i] or 0) end
+    local labels = {u8'Видно руды',u8'Таймеры',u8'До 3 минут',u8'Добыто'}
+    local values = {stats.ready,stats.mined,stats.soon,total}
+    local cols = width >= 580 and 4 or 2
+    local w = floor((width - 10*(cols-1))/cols)
+    for i=1,4 do
+        if (i-1)%cols ~= 0 then imgui.SameLine() end
+        if panels then imgui.BeginChild('##stat'..i,imgui.ImVec2(w,72),true) end
+        imgui.TextColored(COL_DIM,labels[i])
+        if not panels then imgui.SameLine() end
+        imgui.TextColored(i==3 and COL_AMBER or COL_MINT,tostring(values[i] or 0))
+        if panels then imgui.EndChild() end
+    end
+    if not running and oreLib.stop.detail and oreLib.stop.detail ~= '' then
+        imgui.TextWrapped(sfmt(u8'Причина остановки: %s', u8(oreLib.stop.detail)))
+    elseif running and oreLib.recovery.active then
+        imgui.TextColored(COL_WARN, u8'Возврат к цели')
+    elseif running and osclock() < oreLib.recovery.untilAt then
+        imgui.TextColored(COL_WARN, u8'Жду, пока персонаж встанет')
+    elseif not oreLib.scan.ok then
+        imgui.TextColored(COL_WARN, u8'Скан шахты устарел')
+    elseif running and not paused and patrol.mode == 'forecast' then
+        imgui.TextColored(COL_MINT, sfmt(u8'Точка %d    До появления руды %d с',
+            patrol.index, math.max(0, patrol.at - ostime())))
+    end
+end
+
 function imgui.OnDrawFrame()
     if not ui.window.v then return end
     if not themeApplied then themeApplied = true; applyTheme() end
     imgui.ShowCursor = true
-    imgui.SetNextWindowSize(imgui.ImVec2(680, 560), imgui.Cond.FirstUseEver)
-    imgui.SetNextWindowPos(imgui.ImVec2(200, 200), imgui.Cond.FirstUseEver)
-    if imgui.Begin('Arizona Miner##mainwnd', ui.window, imgui.WindowFlags.NoCollapse) == false then
+    local sw,sh = 1280,720
+    if getScreenResolution then sw,sh=getScreenResolution() end
+    local w,h = math.min(810,sw-32), math.min(620,sh-48)
+    imgui.SetNextWindowSize(imgui.ImVec2(w,h), imgui.Cond.FirstUseEver)
+    imgui.SetNextWindowPos(imgui.ImVec2(floor((sw-w)/2),floor((sh-h)/2)),imgui.Cond.FirstUseEver)
+    if imgui.Begin('ARIZONA MINER    /    3.3.9###miner_dashboard', ui.window, imgui.WindowFlags.NoCollapse) == false then
         imgui.End()
         return
     end
-    local running = ui.autoroute.v or ui.automine.v
-    local status = not running and u8'Остановлен' or (ui.bot_paused and u8'Пауза' or u8'Работает')
-    imgui.TextColored(running and not ui.bot_paused and COL_OK or COL_WARN, status)
-    if running then
-        imgui.SameLine()
-        if imgui.Button(ui.bot_paused and u8'Продолжить##session' or u8'Пауза##session') then
-            ui.bot_paused = not ui.bot_paused
-        end
-    end
-    local patrol = oreLib.patrol
-    local stats = oreLib.summary
-    if not running and oreLib.stop.detail and oreLib.stop.detail ~= '' then
-        imgui.TextWrapped(sfmt(u8'Причина остановки: %s', u8(oreLib.stop.detail)))
-    elseif running and oreLib.recovery.active then
-        imgui.TextColored(COL_WARN, u8'Повторный подход к руде')
-    elseif running and osclock() < oreLib.recovery.untilAt then
-        imgui.TextColored(COL_WARN, u8'Жду, пока персонаж встанет')
-    end
-    local routeName = cfg.routes.active ~= '' and u8(cfg.routes.active) or u8'Встроенный'
-    imgui.TextWrapped(sfmt(u8'Маршрут: %s', routeName))
-    imgui.TextColored(NEON1, sfmt(u8'Точек в базе: %d', oreCount))
-    imgui.SameLine()
-    imgui.TextColored(COL_OK, sfmt(u8'Видно: %d', stats.ready))
-    imgui.SameLine()
-    imgui.TextColored(NEON2, sfmt(u8'Скоро: %d', stats.soon))
-    if not oreLib.scan.ok then
-        imgui.TextColored(COL_WARN, u8'Скан шахты устарел')
-    elseif running and not ui.bot_paused and patrol.mode == 'forecast' then
-        imgui.TextColored(NEON1, sfmt(u8'Прогноз: точка маршрута №%d · спавн через %d с',
-            patrol.index, math.max(0, patrol.at - ostime())))
+    local width = imgui.GetWindowWidth()-54
+    local panels = imgui.BeginChild and imgui.EndChild and width >= 360
+    local sidebar = panels and width >= 680
+    oreLib.sessionHeader(width,panels)
+    imgui.Separator()
+    if sidebar then imgui.BeginChild('##menu',imgui.ImVec2(178,0),true) end
+    drawTabs(sidebar,sidebar and 134 or width)
+    if sidebar then imgui.EndChild(); imgui.SameLine() end
+    if panels then imgui.BeginChild('##settings'..activeTab,imgui.ImVec2(0,0),true) end
+    imgui.TextColored(COL_MINT,TABS[activeTab])
+    if activeTab ~= 3 and activeTab ~= 7 then
+        local route = cfg.routes.active ~= '' and u8(cfg.routes.active) or u8'Встроенный'
+        imgui.TextWrapped(sfmt(u8'Маршрут: %s',route))
     end
     imgui.Separator()
-    drawTabs()
     imgui.Spacing()
     -- ===== Tab Content =====
     if activeTab == 1 then
@@ -1421,8 +1461,8 @@ function imgui.OnDrawFrame()
         if uiToggle(u8'Бег CJ', ui.cjrun)                    then cfg.main.cjrun     = ui.cjrun.v;     saveCfg() end
         if uiToggle(u8'Бесконечный бег', ui.infrun)          then cfg.main.infrun    = ui.infrun.v;    saveCfg() end
         if uiToggle(u8'Прерывать анимацию падения', ui.antifail)           then cfg.main.antifail  = ui.antifail.v;  saveCfg() end
-        if uiToggle(u8'Авто-выкапывание (ALT)', ui.automine) then cfg.main.automine  = ui.automine.v;  saveCfg() end
-        if uiToggle(u8'Фаст Волк (свой бег)', ui.fastwalk)   then cfg.main.fastwalk  = ui.fastwalk.v;  saveCfg() end
+        if uiToggle(u8'Автодобыча (ALT)', ui.automine) then cfg.main.automine  = ui.automine.v;  saveCfg() end
+        if uiToggle(u8'Своя скорость бега', ui.fastwalk)   then cfg.main.fastwalk  = ui.fastwalk.v;  saveCfg() end
         if ui.fastwalk.v then
             imgui.Spacing()
             imgui.PushItemWidth(200)
@@ -1443,9 +1483,9 @@ function imgui.OnDrawFrame()
         end
     elseif activeTab == 2 then
         -- ===== ESP =====
-        if uiToggle(u8'Обычный РВХ (150м)', ui.esp_basic) then cfg.main.esp_basic = ui.esp_basic.v; saveCfg() end
-        if uiToggle(u8'Умный спавн РВХ', ui.esp_smart)    then cfg.adv.esp_smart  = ui.esp_smart.v;  saveCfg() end
-        imgui.TextWrapped(u8'Умный РВХ показывает таймеры спавна руды даже вне зоны прорисовки.')
+        if uiToggle(u8'Подсветка руды до 150 м', ui.esp_basic) then cfg.main.esp_basic = ui.esp_basic.v; saveCfg() end
+        if uiToggle(u8'Таймеры за пределами видимости', ui.esp_smart)    then cfg.adv.esp_smart  = ui.esp_smart.v;  saveCfg() end
+        imgui.TextWrapped(u8'Для известных точек видно время до появления руды.')
         imgui.Spacing()
         if uiToggle(u8'Трассеры до руды (линии)', ui.render_lines) then cfg.main.render_lines = ui.render_lines.v; saveCfg() end
         if uiToggle(u8'Статистика руд (HUD)', ui.stats)            then cfg.main.stats        = ui.stats.v;        saveCfg() end
@@ -1460,25 +1500,25 @@ function imgui.OnDrawFrame()
         if uiToggle(u8'Патруль по таймерам руды', forecast) then
             cfg.adv.forecast_patrol = forecast.v; saveCfg()
         end
-        imgui.TextWrapped(u8'Готовая руда в приоритете. Пока её нет, бот выбирает направление по таймерам известных точек вдоль маршрута.')
+        imgui.TextWrapped(u8'Бот идёт к доступной руде. Пока её нет, он продолжает круг с учётом таймеров.')
         imgui.Spacing()
         imgui.Separator()
         imgui.Spacing()
-        if uiToggle(u8'Авто-выкапывание (ALT)', ui.automine) then cfg.main.automine = ui.automine.v; saveCfg() end
+        if uiToggle(u8'Автодобыча (ALT)', ui.automine) then cfg.main.automine = ui.automine.v; saveCfg() end
         imgui.TextWrapped(u8'Авто-копает руду рядом, имитируя нажатие ALT.')
         imgui.Spacing(); imgui.Separator(); imgui.Spacing()
         local an = (cfg.routes.active ~= '' and u8(cfg.routes.active)) or u8'стандартный'
-        imgui.TextColored(NEON1, sfmt(u8'Активный маршрут: %s (%d точек)', an, #MINE_ROUTE))
-        imgui.TextDisabled(u8'Запись, выбор и удаление маршрутов — на вкладке "Маршруты".')
+        imgui.TextWrapped(sfmt(u8'Активный маршрут: %s (%d точек)', an, #MINE_ROUTE))
+        imgui.TextWrapped(u8'Запись, выбор и удаление маршрутов — на вкладке "Маршруты".')
     elseif activeTab == 4 then
         -- ===== База =====
-        imgui.TextColored(NEON1, sfmt(u8'Точек в базе: %d', oreCount))
-        imgui.TextColored(NEON2, sfmt(u8'Модели руды: %s', oreLib.str()))
-        imgui.TextDisabled(u8'Новую модель можно добавить в чате: /oreadd <номер> (или она определится сама при добыче).')
+        imgui.TextColored(COL_MINT, sfmt(u8'Точек в базе: %d', oreCount))
+        imgui.TextColored(COL_AMBER, sfmt(u8'Модели руды: %s', oreLib.str()))
+        imgui.TextWrapped(u8'Новую модель можно добавить в чате: /oreadd <номер> (или она определится сама при добыче).')
         imgui.Spacing()
-        if imgui.Button(u8'Экспорт базы', imgui.ImVec2(205, 30)) then dbExport() end
-        imgui.SameLine()
-        if imgui.Button(u8'Импорт (слияние)', imgui.ImVec2(205, 30)) then
+        imgui.TextColored(COL_DIM, sfmt(u8'Примерных таймеров: %d', oreLib.summary.observed or 0))
+        if imgui.Button(u8'Экспорт базы', imgui.ImVec2(-1, 30)) then dbExport() end
+        if imgui.Button(u8'Импорт (слияние)', imgui.ImVec2(-1, 30)) then
             dbImport(getWorkingDirectory() .. '\\config\\miner_import.dat')
         end
         imgui.Spacing()
@@ -1496,7 +1536,7 @@ function imgui.OnDrawFrame()
             if spawnSamples.count >= 3 then
                 imgui.TextColored(COL_OK, u8'Таймер откалиброван автоматически')
             else
-                imgui.TextColored(NEON2, u8'Накапливаем замеры...')
+                imgui.TextColored(COL_AMBER, u8'Накапливаем замеры...')
             end
         else
             imgui.TextDisabled(u8'Нет замеров. Играй — скрипт сам замеряет время респавна.')
@@ -1519,23 +1559,23 @@ function imgui.OnDrawFrame()
         imgui.PopItemWidth()
         imgui.Spacing(); imgui.Separator(); imgui.Spacing()
         local pr = { cfg.price.stone, cfg.price.bronze, cfg.price.silver, cfg.price.gold, cfg.price.metal }
-        local income, total = 0, 0
+        local income, total = 0, _G.minedStats[0] or 0
         for i = 1, 5 do
             local m = _G.minedStats[i] or 0
             total  = total + m
             income = income + m * (pr[i] or 0)
         end
         local hrs = mmax(0.0167, (osclock() - sessionStart) / 3600.0)
-        imgui.TextColored(NEON1, sfmt(u8'Доход за сессию: %d', income))
-        imgui.TextColored(NEON2, sfmt(u8'Доход в час: %.0f', income / hrs))
+        imgui.TextColored(COL_MINT, sfmt(u8'Доход за сессию: %d', income))
+        imgui.TextColored(COL_AMBER, sfmt(u8'Доход в час: %.0f', income / hrs))
         imgui.TextDisabled(sfmt(u8'Добыто всего: %d шт.', total))
     elseif activeTab == 7 then
         -- ===== Маршруты =====
         local an = (cfg.routes.active ~= '' and u8(cfg.routes.active)) or u8'стандартный'
-        imgui.TextColored(NEON1, sfmt(u8'Активный: %s  (%d точек)', an, #MINE_ROUTE))
+        imgui.TextWrapped(sfmt(u8'Активный: %s  (%d точек)', an, #MINE_ROUTE))
         imgui.Spacing()
         if recording then
-            imgui.TextColored(NEON2, sfmt(u8'ЗАПИСЬ... точек: %d', #recRoute))
+            imgui.TextColored(COL_AMBER, sfmt(u8'ЗАПИСЬ... точек: %d', #recRoute))
             if imgui.Button(u8'Остановить и сохранить', imgui.ImVec2(-1, 30)) then
                 recording = false
                 local nm = uiRouteName()
@@ -1560,7 +1600,7 @@ function imgui.OnDrawFrame()
             imgui.TextDisabled(u8'Имя можно задать в чате: /minerec имя  (стоп: /minerec)')
         end
         imgui.Spacing(); imgui.Separator(); imgui.Spacing()
-        imgui.TextColored(NEON1, u8'Сохранённые маршруты:')
+        imgui.TextColored(COL_MINT, u8'Сохранённые маршруты:')
         imgui.Spacing()
         local lst = routesList()
         if #lst == 0 then
@@ -1570,9 +1610,9 @@ function imgui.OnDrawFrame()
                 local nm = lst[i]
                 local isAct = (cfg.routes.active == nm)
                 if isAct then
-                    imgui.PushStyleColor(imgui.Col.Button, NEON2)
-                    imgui.PushStyleColor(imgui.Col.ButtonHovered, NEON2)
-                    imgui.PushStyleColor(imgui.Col.ButtonActive, NEON2)
+                    imgui.PushStyleColor(imgui.Col.Button, COL_ON)
+                    imgui.PushStyleColor(imgui.Col.ButtonHovered, COL_ONH)
+                    imgui.PushStyleColor(imgui.Col.ButtonActive, COL_ONH)
                 end
                 if imgui.Button(((isAct and u8'> ' or '') .. u8(nm)) .. '##sel' .. i, imgui.ImVec2(-66, 26)) then
                     selectRoute(nm)
@@ -1586,7 +1626,7 @@ function imgui.OnDrawFrame()
         end
     elseif activeTab == 8 then
         -- ===== Авто-ответ =====
-        imgui.TextColored(NEON1, u8'Авто-ответ в /b чат')
+        imgui.TextColored(COL_MINT, u8'Авто-ответ в /b чат')
         imgui.Spacing()
         if uiToggle(u8'Включить авто-ответ', ui.auto_respond) then
             cfg.auto.auto_respond = ui.auto_respond.v
@@ -1599,11 +1639,9 @@ function imgui.OnDrawFrame()
             imgui.TextColored(COL_DIM, u8'Статус: Отключен')
         end
         imgui.Spacing()
-        imgui.PushStyleColor(imgui.Col.Separator, imgui.ImVec4(0.05, 0.85, 1.00, 0.20))
         imgui.Separator()
-        imgui.PopStyleColor()
         imgui.Spacing()
-        imgui.TextColored(NEON2, u8'Фразы для ответа:')
+        imgui.TextColored(COL_AMBER, u8'Фразы для ответа:')
         imgui.Spacing()
         imgui.PushItemWidth(-1)
         imgui.TextDisabled(u8'Пример: Я тут, да здесь...')
@@ -1617,11 +1655,9 @@ function imgui.OnDrawFrame()
         imgui.TextColored(COL_DIM, u8'Укажите варианты через запятую,')
         imgui.TextColored(COL_DIM, u8'бот выберет один случайно.')
         imgui.Spacing()
-        imgui.PushStyleColor(imgui.Col.Separator, imgui.ImVec4(0.05, 0.85, 1.00, 0.20))
         imgui.Separator()
-        imgui.PopStyleColor()
         imgui.Spacing()
-        imgui.TextColored(NEON2, u8'Настройки:')
+        imgui.TextColored(COL_AMBER, u8'Настройки:')
         imgui.Spacing()
         imgui.PushItemWidth(200)
         if imgui.SliderInt(u8'Задержка (сек)##autodelay', ui.auto_respond_delay, 1, 15) then
@@ -1631,13 +1667,11 @@ function imgui.OnDrawFrame()
         end
         imgui.PopItemWidth()
         imgui.Spacing()
-        imgui.PushStyleColor(imgui.Col.Separator, imgui.ImVec4(0.05, 0.85, 1.00, 0.20))
         imgui.Separator()
-        imgui.PopStyleColor()
         imgui.Spacing()
-        imgui.PushStyleColor(imgui.Col.Button, imgui.ImVec4(0.00, 0.55, 0.75, 1.00))
-        imgui.PushStyleColor(imgui.Col.ButtonHovered, imgui.ImVec4(0.05, 0.70, 0.90, 1.00))
-        imgui.PushStyleColor(imgui.Col.ButtonActive, imgui.ImVec4(0.05, 0.85, 1.00, 1.00))
+        imgui.PushStyleColor(imgui.Col.Button, COL_ON)
+        imgui.PushStyleColor(imgui.Col.ButtonHovered, COL_ONH)
+        imgui.PushStyleColor(imgui.Col.ButtonActive, imgui.ImVec4(0.35, 0.85, 0.73, 1.00))
         if imgui.Button(u8'Отправить сейчас##mansend', imgui.ImVec2(-1, 32)) then
             sendRandomResponse()
         end
@@ -1646,6 +1680,7 @@ function imgui.OnDrawFrame()
         imgui.TextColored(COL_DIM, u8'Авто-ответ срабатывает при')
         imgui.TextColored(COL_DIM, u8'входящем сообщении в /b чат.')
     end
+    if panels then imgui.EndChild() end
     imgui.End()
 end
 _G.minedStats = _G.minedStats or { [0]=0, [1]=0, [2]=0, [3]=0, [4]=0, [5]=0 }
@@ -1783,22 +1818,7 @@ function oreLib.initialize()
     fontSmall = renderCreateFont('Arial', 9, 5)
     sampRegisterChatCommand('miner', function() ui.window.v = not ui.window.v; imgui.ShowCursor = ui.window.v end)
     sampRegisterChatCommand('mine', function()
-        local on = not (ui.autoroute.v and ui.automine.v)
-        ui.autoroute.v = on; ui.automine.v = on
-        cfg.adv.autoroute = on; cfg.main.automine = on; saveCfg()
-        oreLib.recovery.untilAt = 0
-        if on then
-            oreLib.lastDigAttempt = -math.huge
-            ui.bot_paused = false
-            oreLib.stop.reason = nil; oreLib.stop.at = 0; oreLib.stop.detail = nil
-        else
-            oreLib.releaseInput()
-        end
-        if on then
-            sampAddChatMessage(u8:decode(u8'{00FF00}[Miner] Шахта ВКЛ: бег по кругу + авто-ALT. /bot - пауза, /miner - меню.'), -1)
-        else
-            sampAddChatMessage(u8:decode(u8'{FFAA00}[Miner] Шахта ВЫКЛ.'), -1)
-        end
+        oreLib.setSession(not (ui.autoroute.v and ui.automine.v))
     end)
     sampRegisterChatCommand('bot', function()
         ui.bot_paused = not ui.bot_paused
@@ -1830,7 +1850,7 @@ function oreLib.initialize()
             return
         end
         local x, y, z = getCharCoordinates(PLAYER_PED)
-        out:write('version=3.3.8\n', 'time=', tostring(ostime()), '\n',
+        out:write('version=3.3.9\n', 'time=', tostring(ostime()), '\n',
             sfmt('player=%.1f,%.1f,%.1f\n', x, y, z),
             'ore_models=', oreLib.str(), '\n',
             'scan=', oreLib.scan.ok and 'ok' or 'error', '\n',
@@ -3917,7 +3937,7 @@ function main()
     oreLib.startScanning()
     oreLib.startNavigation()
     oreLib.startServices()
-    print('Arizona Miner 3.3.8: Loaded successfully (/miner, /mine)')
+    print('Arizona Miner 3.3.9: Loaded successfully (/miner, /mine)')
     oreLib.render()
 end
 function hook.onSetObjectMaterial(objectId, data)
