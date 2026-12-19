@@ -1,6 +1,6 @@
 script_name('Arizona Miner')
 script_authors('ownedflow / adapted for python-bot project')
-script_version('3.2.9-lua')
+script_version('3.3.0-lua')
 local imgui    = require 'imgui'
 local encoding = require 'encoding'
 local inicfg   = require 'inicfg'
@@ -1870,7 +1870,6 @@ function oreLib.initialize()
         routeLoadActive()
     end
     if ui.cjrun.v  then setAnimGroupForChar(PLAYER_PED, 'PLAYER') end
-    if ui.infrun.v then memory.setint8(0xB7CEE4, 1) end
     do
         local logPath = getWorkingDirectory() .. '\\config\\ai_log.txt'
         local lf = io.open(logPath, 'r')
@@ -3495,6 +3494,30 @@ function oreLib.startServices()
     end)
 end
 
+-- Infinite Run uses the same game flag as the supplied MoonLoader script.
+-- Restore the value that was present before enabling on disable/unload.
+oreLib.infiniteRun = {active = false}
+function oreLib.infiniteRun.update(enabled)
+    local state = oreLib.infiniteRun
+    if enabled then
+        if not state.active then
+            state.previous = memory.getint8(0xB7CEE4)
+            state.active = true
+        end
+        memory.setint8(0xB7CEE4, 1)
+    elseif state.active then
+        memory.setint8(0xB7CEE4, state.previous)
+        state.active = false
+        state.previous = nil
+    end
+end
+
+function onScriptTerminate(script, quitGame)
+    if script == thisScript() then
+        pcall(oreLib.infiniteRun.update, false)
+    end
+end
+
 function oreLib.render()
     -- Main Render Loop
     local R_CELLS    = ceil(150 / GRID_CELL)  -- grid radius covering the 150m draw range
@@ -3508,6 +3531,7 @@ function oreLib.render()
     while true do
         wait(0)
         imgui.Process = ui.window.v
+        oreLib.infiniteRun.update(ui.infrun.v)
         local px, py, pz = getCharCoordinates(PLAYER_PED)
         if ui.antifail.v and isCharPlayingAnim(PLAYER_PED, 'FALL_collapse') then
             clearCharTasksImmediately(PLAYER_PED)
@@ -3645,7 +3669,7 @@ function main()
     oreLib.startScanning()
     oreLib.startNavigation()
     oreLib.startServices()
-    print('Arizona Miner 3.2.9: Loaded successfully (/miner, /mine)')
+    print('Arizona Miner 3.3.0: Loaded successfully (/miner, /mine)')
     oreLib.render()
 end
 function hook.onSetObjectMaterial(objectId, data)
