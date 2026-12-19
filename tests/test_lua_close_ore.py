@@ -67,7 +67,7 @@ class CloseOreTests(unittest.TestCase):
                 otherX=1; assert(isOreOccupied(0,0,0))
             """)
 
-    def test_arrival_checks_path_up_to_rock_and_faces_target(self):
+    def test_arrival_checks_path_and_does_not_wait_for_camera(self):
         try:
             from lupa import luajit20, luajit21
         except ImportError:
@@ -78,6 +78,7 @@ class CloseOreTests(unittest.TestCase):
             lua = engine.LuaRuntime(encoding=None)
             lua.execute(b"""
                 abs,sqrt,mmax=math.abs,math.sqrt,math.max
+                oreLib={scan={}}
                 oreDB={ore={x=1.8,y=0,z=0,active=true}}
                 function osclock() return 1 end
                 function canNavigate() return true end
@@ -86,7 +87,7 @@ class CloseOreTests(unittest.TestCase):
                 function freshOreScan() return true end
                 function isOreOccupied() return false end
                 function stopMoving() stopped=true end
-                function faceDirection() return 1 end
+                function faceDirection() error("unnecessary camera wait") end
                 function rayClearAhead(x,y,z,dx,dy,d) return d<=1.4 end
             """+approach+b"""
                 assert(runToCoord(1.8,0,0,1.8,false,'ore',false)=='arrived')
@@ -103,7 +104,7 @@ class CloseOreTests(unittest.TestCase):
         selector = source[source.index(b'        local lastFullSearch ='):source.index(b'        local function nearestRouteIdx(')]
         approach = source[source.index(b'        local function runToCoord('):source.index(b'        local function returnToRoute(')]
         setup = b'''
-            oreLib = {log=function() end}
+            oreLib = {scan={},log=function() end}
             ceil,abs,sqrt = math.ceil,math.abs,math.sqrt
             GRID_CELL=4; sfmt=string.format
             routeBanned={blocked=999}
@@ -149,7 +150,7 @@ class CloseOreTests(unittest.TestCase):
         code = source[source.index(b'        local function runToCoord('):source.index(b'        local function walkToOre(')]
         setup = b"""
             abs,sqrt,mmax=math.abs,math.sqrt,math.max
-            oreLib={recovery={},navStats={},nav={},log=function() end}
+            oreLib={scan={},recovery={},navStats={},nav={},log=function() end}
             trail={}; navBlocked={}; navBlockedVersion=0
             MINE_ROUTE={{x=9,y=0,z=0}}
             oreDB={ore={x=0.1,y=0,z=0,active=true}}
@@ -162,6 +163,7 @@ class CloseOreTests(unittest.TestCase):
             function freshOreScan() return true end
             function isOreOccupied() return false end
             function stopMoving() stopped=true end
+            function laneClear() return false end
             function nearestRouteIdx() return anchor end
             function oreLib.nav.findReturnStep() return step,0 end
             function closeReadyOreKey(x,y,z,r)

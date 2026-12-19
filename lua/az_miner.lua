@@ -1,6 +1,6 @@
 script_name('Arizona Miner')
 script_authors('ownedflow / adapted for python-bot project')
-script_version('3.3.7-lua')
+script_version('3.3.8-lua')
 local imgui    = require 'imgui'
 local encoding = require 'encoding'
 local inicfg   = require 'inicfg'
@@ -279,7 +279,7 @@ do
     end
     function oreLib.releaseInput()
         pcall(function()
-            setGameKeyState(1, 0); setGameKeyState(16, 0); setGameKeyState(2, 0); setGameKeyState(21, 0)
+            setGameKeyState(0, 0); setGameKeyState(1, 0); setGameKeyState(16, 0); setGameKeyState(2, 0); setGameKeyState(21, 0)
             setVirtualKeyDown(18, false)
             setVirtualKeyDown(0x20, false)
             setVirtualKeyDown(0x53, false)
@@ -1830,7 +1830,7 @@ function oreLib.initialize()
             return
         end
         local x, y, z = getCharCoordinates(PLAYER_PED)
-        out:write('version=3.3.7\n', 'time=', tostring(ostime()), '\n',
+        out:write('version=3.3.8\n', 'time=', tostring(ostime()), '\n',
             sfmt('player=%.1f,%.1f,%.1f\n', x, y, z),
             'ore_models=', oreLib.str(), '\n',
             'scan=', oreLib.scan.ok and 'ok' or 'error', '\n',
@@ -2162,6 +2162,16 @@ end
 -- Route edges are recorded walks, not a fully connected XY map. Never plan a
 -- shortcut across two nearby points that may be on opposite sides of a ledge.
 oreLib.nav = {}
+
+-- GTA left stick: right is positive X, forward is negative Y. Project
+-- the chosen world direction onto the current camera basis each frame.
+function oreLib.nav.oreAxes(cx, cy, dx, dy)
+    if not cx or not cy then return end
+    local right, forward = cy*dx-cx*dy, cx*dx+cy*dy
+    local norm = math.sqrt(right*right + forward*forward)
+    if norm < 0.001 then return end
+    return math.floor(128*right/norm+0.5), math.floor(-128*forward/norm+0.5)
+end
 function oreLib.nav.routePath(route, first, last, blocked, now)
     if not route or #route == 0 or not first or not last then return nil end
     local best
@@ -2287,18 +2297,27 @@ end
 
 -- Nearby targets bypass route planning and its negative cache.
 function oreLib.nav.pickCloseOre(candidates, x, y, z, radius, now, banned, occupied, clear, exclude)
-    local best, bestSquared = nil, radius * radius
+    local eligible = {}
     for _, item in ipairs(candidates) do
         local ore, key = item.ore, item.key
         local dx, dy = ore.x - x, ore.y - y
         local squared = dx * dx + dy * dy
         if key ~= exclude and ore.active == true and math.abs(ore.z - z) <= 1.8
-            and (banned[key] or 0) <= now and squared < bestSquared
-            and not occupied(ore) and clear(x, y, z, ore.x, ore.y, ore.z, false) then
-            best, bestSquared = key, squared
+            and (banned[key] or 0) <= now and squared <= radius*radius then
+            item.squared = squared
+            eligible[#eligible+1] = item
         end
     end
-    return best
+    table.sort(eligible, function(a,b)
+        if a.squared == b.squared then return a.key < b.key end
+        return a.squared < b.squared
+    end)
+    for _, item in ipairs(eligible) do
+        local ore = item.ore
+        if not occupied(ore) and clear(x,y,z,ore.x,ore.y,ore.z,false) then
+            return item.key
+        end
+    end
 end
 
 -- Keep walking through modest turns and avoid sprint switching each frame.
@@ -2430,7 +2449,7 @@ function oreLib.startNavigation()
         end
         local function stopMoving()
             movingForward, sprinting = false, false
-            setGameKeyState(1, 0); setGameKeyState(16, 0); setGameKeyState(2, 0)
+            setGameKeyState(0, 0); setGameKeyState(1, 0); setGameKeyState(16, 0); setGameKeyState(2, 0)
         end
         local function recoverSideways(side)
             stopMoving()
@@ -2458,6 +2477,13 @@ function oreLib.startNavigation()
         local avoidAngles = {24, 48, 72, 96, 120}
         local function chooseHeading(cx, cy, cz, dx, dy, withObjects, distance, context, closeApproach)
             local now = osclock()
+            -- Recheck the direct line before following an old avoidance turn.
+            if context == 'ore' and avoidPoint
+                and rayClearAhead(cx,cy,cz,dx,dy,mmin(PROBE,distance),withObjects)
+                and oreLib.groundCorridor(cx,cy,cz,dx,dy,mmin(1.4,distance)) then
+                avoidPoint = nil
+                return dx,dy
+            end
             if avoidPoint and avoidPoint.context == context and now < avoidPoint.untilAt then
                 local ax, ay = avoidPoint.x - cx, avoidPoint.y - cy
                 local remaining = sqrt(ax * ax + ay * ay)
@@ -2517,6 +2543,14 @@ function oreLib.startNavigation()
             local patrol = context:sub(1, 6) == 'route '
             local ore = context == 'ore'
             local alignment = faceDirection(vx, vy, ore)
+            local side, forward
+            if ore then
+                local ax, ay = oreLib.cameraDirection()
+                side, forward = oreLib.nav.oreAxes(ax, ay, vx, vy)
+                if not side then stopMoving(); return 'turning' end
+                -- The stick is aimed at the chosen direction, independently of camera yaw.
+                alignment = 1
+            end
             if patrol and movingForward and alignment < 0.82 then
                 local ax, ay = oreLib.cameraDirection()
                 if not ax or not rayClearAhead(cx, cy, cz, ax, ay, 1.6, true) then
@@ -2530,8 +2564,12 @@ function oreLib.startNavigation()
                 stopMoving()
                 return 'turning'
             end
-            -- The camera can still be turning. Check the actual heading before W.
-            if not oreLib.cameraStepSafe('w', mmin(1.4, distance)) then
+            -- Check ground along the commanded movement, then current velocity.
+            local function safeStep(length)
+                if ore then return oreLib.groundCorridor(cx,cy,cz,vx,vy,length) end
+                return oreLib.cameraStepSafe('w', length)
+            end
+            if not safeStep(mmin(1.4, distance)) then
                 stopMoving()
                 oreLib.noteEdge(cx, cy, cz, context)
                 return 'blocked'
@@ -2545,11 +2583,13 @@ function oreLib.startNavigation()
                 return 'blocked'
             end
             local sprintSafe = allowSprint and distance > (ore and 2.7 or 4) and alignment >= 0.95
-                and oreLib.cameraStepSafe('w', 3.2)
+                and safeStep(3.2)
+                and (not ore or rayClearAhead(cx,cy,cz,vx,vy,mmin(distance,3.2),not closeApproach))
             local shouldMove, nextSprint = oreLib.nav.movementDecision(alignment, movingForward, sprinting,
                 closeApproach, allowSprint, distance, sprintSafe, patrol, ore)
             movingForward, sprinting = shouldMove, nextSprint
-            setGameKeyState(1, sprinting and -255 or -128)
+            setGameKeyState(0, side or 0)
+            setGameKeyState(1, forward or (sprinting and -255 or -128))
             setGameKeyState(16, sprinting and 1 or 0)
             return 'moving'
         end
@@ -2570,6 +2610,7 @@ function oreLib.startNavigation()
         end
         local lastFullSearch = -math.huge
         local closeDiagnostics = {}
+        local directChoice
         local function closeReadyOreKey(px, py, pz, radius, exclude)
             if not freshOreScan() then return nil end
             local candidates = {}
@@ -2604,6 +2645,11 @@ function oreLib.startNavigation()
                         end
                     end
                 end
+            end
+            if chosen and not exclude then
+                local d = oreDB[chosen]
+                directChoice = {key=chosen, at=now, scan=oreLib.scan.lastOkAt,
+                    x=px,y=py,z=pz,tx=d.x,ty=d.y,tz=d.z}
             end
             return chosen
         end
@@ -2681,7 +2727,7 @@ function oreLib.startNavigation()
         local function runToCoord(tx, ty, tz, arriveDist, retarget, targetKey, isWaypoint)
             local started = osclock()
             local bestDist, lastProgress, lastOreCheck = math.huge, started, -math.huge
-            local sideStepUsed = false
+            local sideStepUsed, lastScanAt, issued = false, nil, false
             while canNavigate() do
                 local now = osclock()
                 local cx, cy, cz = getCharCoordinates(PLAYER_PED)
@@ -2698,14 +2744,17 @@ function oreLib.startNavigation()
                     stopMoving(); return 'gone'
                 end
 
-                if not targetKey and recoveringRoute and now - lastOreCheck >= 0.12 then
+                local scanAt = oreLib.scan.lastOkAt
+                local checkDue = now - lastOreCheck >= 0.12 or scanAt ~= lastScanAt
+                lastScanAt = scanAt
+                if not targetKey and recoveringRoute and checkDue then
                     lastOreCheck = now
                     local nearby = closeReadyOreKey(cx, cy, cz, 12)
                     if nearby then
                         stopMoving()
                         return 'retarget', nearby
                     end
-                elseif targetKey and now - lastOreCheck >= 0.12 then
+                elseif targetKey and checkDue then
                     lastOreCheck = now
                     if target and isOreOccupied(target.x, target.y, target.z) then
                         stopMoving(); return 'occupied'
@@ -2721,6 +2770,13 @@ function oreLib.startNavigation()
                             end
                         end
                     end
+                    -- A route may have been necessary earlier. Leave it as soon as
+                    -- a safe direct leg to the same ore opens.
+                    if isWaypoint and target
+                        and (target.x-cx)^2+(target.y-cy)^2 <= 12^2
+                        and laneClear(cx,cy,cz,target.x,target.y,target.z,false,true) then
+                        return 'direct'
+                    end
                 end
 
                 local closeApproach = distance < 6
@@ -2730,13 +2786,19 @@ function oreLib.startNavigation()
                         or rayClearAhead(cx, cy, cz, dx, dy, mmax(0.1, distance - 0.5), false)) then
                     if isWaypoint then return 'arrived' end
                     stopMoving()
-                    if distance <= 0.3 then return 'arrived' end
-                    if faceDirection(dx, dy, true) >= 0.97 then return 'arrived' end
+                    -- Mining uses proximity and ALT. Camera yaw is not a measure
+                    -- of character facing when the stick has two active axes.
+                    return 'arrived'
                 else
                     local context = targetKey and (isWaypoint and 'approach' or 'ore') or 'return'
                     local vx, vy = chooseHeading(cx, cy, cz, dx, dy, not closeApproach, distance, context, closeApproach)
                     local movement = steerAndMove(cx, cy, cz, vx, vy, distance, distance > 4 or (targetKey and not isWaypoint and distance > 2.7), context, closeApproach)
                     if movement == 'blocked' then return 'stuck' end
+                    if movement == 'moving' and target and not issued and not isWaypoint then
+                        issued = true
+                        oreLib.log(sfmt('[TARGET] %s first_input_ms=%.0f dist=%.1f',
+                            targetKey,1000*(osclock()-started),distance))
+                    end
                 end
 
                 local remaining = sqrt(distance * distance + dz * dz)
@@ -2816,15 +2878,31 @@ function oreLib.startNavigation()
             local d = oreDB[tgtKey]
             if not d or not d.active then stopMoving(); return false end
             avoidPoint = nil
+            local selectedAt = osclock()
             local st = 'no_path'
             for retry = 1, 2 do
                 local px, py, pz = getCharCoordinates(PLAYER_PED)
-                local plan = oreLib.nav.planOre(MINE_ROUTE, px, py, pz, d,
-                    function(x, y, z, tx, ty, tz, objects)
-                        local target = not objects and getDist(tx, ty, tz, d.x, d.y, d.z) < 0.1
-                        return laneClear(x, y, z, tx, ty, tz, objects, target)
-                    end, navBlocked, osclock())
+                local checked = directChoice
+                directChoice = nil
+                local plan
+                if retry == 1 and not keepTarget and checked and checked.key == tgtKey
+                    and checked.scan == oreLib.scan.lastOkAt and osclock()-checked.at < 0.03
+                    and checked.x == px and checked.y == py and checked.z == pz
+                    and checked.tx == d.x and checked.ty == d.y and checked.tz == d.z then
+                    plan = {mode='direct',score=getDist(px,py,pz,d.x,d.y,d.z)}
+                else
+                    plan = oreLib.nav.planOre(MINE_ROUTE, px, py, pz, d,
+                        function(x, y, z, tx, ty, tz, objects)
+                            local target = not objects and getDist(tx, ty, tz, d.x, d.y, d.z) < 0.1
+                            return laneClear(x, y, z, tx, ty, tz, objects, target)
+                        end, navBlocked, osclock())
+                end
                 if not plan then break end
+                if retry == 1 then
+                    oreLib.log(sfmt('[TARGET] %s mode=%s dist=%.1f seen_ms=%.0f plan_ms=%.0f',
+                        tgtKey,plan.mode,getDist(px,py,pz,d.x,d.y,d.z),
+                        1000*(selectedAt-(d.spawnAt or selectedAt)),1000*(osclock()-selectedAt)))
+                end
                 oreLib.navStats.mode = plan.mode
                 oreLib.navStats.selected = oreLib.navStats.selected + 1
                 oreLib.navStats.pathMeters = oreLib.navStats.pathMeters + plan.score
@@ -2852,6 +2930,11 @@ function oreLib.startNavigation()
                             end
                             local goal = MINE_ROUTE[targets[aim]]
                             st = runToCoord(goal.x, goal.y, goal.z, 2.4, not keepTarget, tgtKey, true)
+                            if st == 'direct' then
+                                avoidPoint = nil
+                                st = 'arrived'
+                                break
+                            end
                             if st ~= 'arrived' then
                                 if st == 'stuck' or st == 'timeout' then
                                     navBlocked[targets[aim]] = osclock() + 30
@@ -2884,6 +2967,7 @@ function oreLib.startNavigation()
             if st == 'occupied' then routeBanned[tgtKey] = osclock() + 0.35 end
             if st == 'retarget' then routeBanned[tgtKey] = osclock() + 1 end
             oreLib.log(sfmt('[TARGET] %s: %s (%.1f, %.1f, %.1f)', tgtKey, st, d.x, d.y, d.z))
+            oreLib.log(sfmt('[TARGET] %s approach_ms=%.0f result=%s',tgtKey,1000*(osclock()-selectedAt),st))
             return st == 'arrived'
         end
         local function stepBackAndReturn(tgtKey)
@@ -3833,7 +3917,7 @@ function main()
     oreLib.startScanning()
     oreLib.startNavigation()
     oreLib.startServices()
-    print('Arizona Miner 3.3.7: Loaded successfully (/miner, /mine)')
+    print('Arizona Miner 3.3.8: Loaded successfully (/miner, /mine)')
     oreLib.render()
 end
 function hook.onSetObjectMaterial(objectId, data)
