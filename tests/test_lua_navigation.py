@@ -65,6 +65,19 @@ class NavigationTests(unittest.TestCase):
             assert(alternate.indices[1] == 2 and alternate.indices[4] == 5)
         ''')
 
+    def test_exit_corridor_is_checked_toward_ore(self):
+        self.run_lua(b'''
+            local route={{x=0,y=0,z=0},{x=5,y=0,z=0},{x=10,y=0,z=0}}
+            local ore={x=10,y=0,z=0}
+            local function lane(x,y,z,tx,ty,tz,objects)
+                if objects then return x==0 and tx==0 end
+                return tx==10 and x==10
+            end
+            local plan=oreLib.nav.planOre(route,0,0,0,ore,lane,{},0)
+            assert(plan and plan.mode=='route' and plan.entry==1)
+            assert(plan.indices[#plan.indices]==3)
+        ''')
+
     def test_fast_route_scores_match_detailed_paths(self) -> None:
         self.run_lua(b'''
             local route = {}

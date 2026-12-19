@@ -1,6 +1,6 @@
 script_name('Arizona Miner')
 script_authors('ownedflow / adapted for python-bot project')
-script_version('3.3.1-lua')
+script_version('3.3.2-lua')
 local imgui    = require 'imgui'
 local encoding = require 'encoding'
 local inicfg   = require 'inicfg'
@@ -2208,8 +2208,12 @@ function oreLib.nav.planOre(route, px, py, pz, ore, laneClear, blocked, now, cac
     if #route == 0 then return nil end
     local entries = cachedEntries or oreLib.nav.routeAnchors(
         route, px, py, pz, 10, laneClear, blocked, now, true)
+    -- Test the final leg in the direction the player will actually walk.
     local exits = oreLib.nav.routeAnchors(
-        route, ore.x, ore.y, ore.z, 7, laneClear, blocked, now, false)
+        route, ore.x, ore.y, ore.z, 7,
+        function(x, y, z, tx, ty, tz)
+            return laneClear(tx, ty, tz, x, y, z, false)
+        end, blocked, now, false)
     local best
     for _, entry in ipairs(entries) do
         for _, exit in ipairs(exits) do
@@ -2545,7 +2549,10 @@ function oreLib.startNavigation()
                                 metrics = oreLib.nav.routeMetrics(MINE_ROUTE, navBlocked, clk)
                             end
                             plan = oreLib.nav.planOre(MINE_ROUTE, px, py, pz, d,
-                                laneClear, navBlocked, clk, entries, metrics, item.distance <= 20)
+                                function(x, y, z, tx, ty, tz, objects)
+                                    local target = not objects and getDist(tx, ty, tz, d.x, d.y, d.z) < 0.1
+                                    return laneClear(x, y, z, tx, ty, tz, objects, target)
+                                end, navBlocked, clk, entries, metrics, item.distance <= 20)
                         end
                         oreLib.navStats.plans = oreLib.navStats.plans + 1
                         orePlanCache[item.key] = {result = plan or false, ore = d,
@@ -2603,7 +2610,7 @@ function oreLib.startNavigation()
                 if distance > 0.01 then dx, dy = dx / distance, dy / distance end
                 if distance <= arriveDist and dz <= 1.8
                     and (isWaypoint or distance <= 0.2
-                        or rayClearAhead(cx, cy, cz, dx, dy, distance, false)) then
+                        or rayClearAhead(cx, cy, cz, dx, dy, mmax(0.1, distance - 0.5), false)) then
                     if isWaypoint then return 'arrived' end
                     stopMoving()
                     if distance <= 0.3 then return 'arrived' end
@@ -3695,7 +3702,7 @@ function main()
     oreLib.startScanning()
     oreLib.startNavigation()
     oreLib.startServices()
-    print('Arizona Miner 3.3.1: Loaded successfully (/miner, /mine)')
+    print('Arizona Miner 3.3.2: Loaded successfully (/miner, /mine)')
     oreLib.render()
 end
 function hook.onSetObjectMaterial(objectId, data)

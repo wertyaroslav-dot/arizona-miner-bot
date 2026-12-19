@@ -24,6 +24,32 @@ class CloseOreTests(unittest.TestCase):
                 assert(not laneClear(0,0,0,4,0,3,false,true))
             """)
 
+    def test_arrival_checks_path_up_to_rock_and_faces_target(self):
+        try:
+            from lupa import luajit20, luajit21
+        except ImportError:
+            self.skipTest('lupa unavailable')
+        source = (Path(__file__).parents[1] / 'lua/az_miner.lua').read_bytes()
+        approach = source[source.index(b'        local function runToCoord('):source.index(b'        local function returnToRoute(')]
+        for engine in (luajit20, luajit21):
+            lua = engine.LuaRuntime(encoding=None)
+            lua.execute(b"""
+                abs,sqrt,mmax=math.abs,math.sqrt,math.max
+                oreDB={ore={x=1.8,y=0,z=0,active=true}}
+                function osclock() return 1 end
+                function canNavigate() return true end
+                function getCharCoordinates() return 0,0,0 end
+                function rememberStep() end
+                function freshOreScan() return true end
+                function isOreOccupied() return false end
+                function stopMoving() stopped=true end
+                function faceDirection() return 1 end
+                function rayClearAhead(x,y,z,dx,dy,d) return d<=1.4 end
+            """+approach+b"""
+                assert(runToCoord(1.8,0,0,1.8,false,'ore',false)=='arrived')
+                assert(stopped)
+            """)
+
     def test_spawn_bypasses_cached_failure_and_interrupts_waypoint(self):
         try:
             from lupa import luajit20, luajit21
