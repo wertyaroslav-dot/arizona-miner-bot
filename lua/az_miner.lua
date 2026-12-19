@@ -1,6 +1,6 @@
 script_name('Arizona Miner')
 script_authors('ownedflow / adapted for python-bot project')
-script_version('3.3.0-lua')
+script_version('3.3.1-lua')
 local imgui    = require 'imgui'
 local encoding = require 'encoding'
 local inicfg   = require 'inicfg'
@@ -1100,7 +1100,7 @@ local function dbLoad()
             if oreLib.inMine(nx, ny, nz) then
                 local k = oreKey(nx, ny, nz)
                 local _tm = (p[8] == 1) and p[5] and (os.time() - p[5] < 1800) or false
-                oreInsert(k, { x=nx, y=ny, z=nz, ls=p[4], ct=p[5], type=p[6] or 0, locked = (p[7] == 1), timer = _tm })
+                oreInsert(k, { x=nx, y=ny, z=nz, ls=p[4], ct=p[5], type=p[6] or 0, locked = (p[7] == 1), timer = _tm, timerSource = (_tm and p[9] == 2) and 'observed' or (_tm and 'confirmed' or nil) })
             end
         end
     end
@@ -1125,8 +1125,8 @@ end
 local function dbSave()
     local lines = {}
     for _, d in pairs(oreDB) do
-        lines[#lines + 1] = sfmt('%.3f|%.3f|%.3f|%d|%d|%d|%d|%d\n',
-            d.x, d.y, d.z, d.ls or 0, d.ct or 0, d.type or 0, d.locked and 1 or 0, d.timer and 1 or 0)
+        lines[#lines + 1] = sfmt('%.3f|%.3f|%.3f|%d|%d|%d|%d|%d|%d\n',
+            d.x, d.y, d.z, d.ls or 0, d.ct or 0, d.type or 0, d.locked and 1 or 0, d.timer and 1 or 0, d.timerSource == 'observed' and 2 or (d.timer and 1 or 0))
     end
     return oreLib.atomicWrite(DB_FILE, table.concat(lines))
 end
@@ -1887,6 +1887,7 @@ function oreLib.startScanning()
         local nearTrack = {}
         local prevPx, prevPy = nil, nil
         local prevMining = false
+        local nearbyMining = {}
         local sfmt = string.format
         while true do
             wait(ui.autoroute.v and not ui.bot_paused and 150 or 500)
@@ -1970,6 +1971,21 @@ function oreLib.startScanning()
                 local changed = false
                 local nowS = ostime()
                 local nowClk = osclock()
+                -- Record another player's mining animation near an active ore.
+                -- A mere disappearance may be streaming, so it is not enough.
+                pcall(function()
+                    for _, ped in ipairs(getAllChars()) do
+                        if ped ~= PLAYER_PED and doesCharExist(ped)
+                            and isCharPlayingAnim(ped, 'BOMBER_plant') then
+                            local x, y, z = getCharCoordinates(ped)
+                            forEachOreNear(x, y, 2, function(key, ore)
+                                if ore.active == true and getDist(x, y, z, ore.x, ore.y, ore.z) <= 3.5 then
+                                    nearbyMining[key] = nowClk
+                                end
+                            end)
+                        end
+                    end
+                end)
                 for k, d in pairs(oreDB) do
                     local distToOre = getDist(px, py, pz, d.x, d.y, d.z)
                     if distToOre < 230.0 then
@@ -1986,7 +2002,7 @@ function oreLib.startScanning()
                             end
                             d.ls = nowS
                             if d.ct ~= 0 then
-                                local wasMined = (d.timer == true)
+                                local wasMined = (d.timer == true and d.timerSource ~= 'observed')
                                 local realInterval = nowS - d.ct
                                 if wasMined and realInterval > 30 and realInterval < 1200 then
                                     spawnSamples.sum   = spawnSamples.sum + realInterval
@@ -2004,7 +2020,8 @@ function oreLib.startScanning()
                                 oreSpawnFlash[k] = osclock()
                                 changed = true
                             end
-                            if d.timer then d.timer = false; changed = true end
+                            if d.timer then d.timer = false; d.timerSource = nil; changed = true end
+                            nearbyMining[k] = nil
                         else
                             if wasActive == true then
                                 -- Руда была и исчезла (скан успешный). Различаем:
@@ -2012,7 +2029,14 @@ function oreLib.startScanning()
                                 -- просто исчезновение (другой игрок/десинк) -> пустая точка без прогноза.
                                 d.ct = nowS
                                 local confirmed = (lastRewardKey == k) and (nowClk - lastRewardT < 8.0)
-                                d.timer = confirmed and true or false
+                                local observed = distToOre <= 45 and nearbyMining[k]
+                                    and nowClk - nearbyMining[k] <= 3
+                                d.timer = (confirmed or observed) and true or false
+                                d.timerSource = confirmed and 'confirmed' or (observed and 'observed' or nil)
+                                if observed and not confirmed then
+                                    oreLib.log(sfmt('[TIMER] observed player mining %s (estimate)', k))
+                                end
+                                nearbyMining[k] = nil
                                 if confirmed then lastRewardKey = nil end
                                 changed = true
                             elseif d.ct == 0 then
@@ -3367,7 +3391,7 @@ function oreLib.startServices()
         end
         local function buildStatus()
             local px, py, pz = getCharCoordinates(PLAYER_PED)
-            local ready, soon, total, minedSpots, expired = 0, 0, 0, 0, 0
+            local ready, soon, total, minedSpots, expired, observedTimers = 0, 0, 0, 0, 0, 0
             local nowS = ostime()
             local spawnT = tonumber(cfg.main.spawn_time) or 380
             local soonW = oreLib.SOON_WINDOW or 180
@@ -3377,6 +3401,7 @@ function oreLib.startServices()
                 if st == 'active' then ready = ready + 1
                 elseif st == 'mined' then
                     minedSpots = minedSpots + 1
+                    if d.timerSource == 'observed' then observedTimers = observedTimers + 1 end
                     if eta <= soonW then soon = soon + 1 end
                 elseif st == 'expired' then expired = expired + 1 end
             end
@@ -3404,6 +3429,7 @@ function oreLib.startServices()
             kv('ores_soon_window', soonW)
             kv('ores_mined', minedSpots)
             kv('ores_timers_memory', minedSpots)
+            kv('ores_timers_observed', observedTimers)
             kv('ores_expired', expired)
             local mt = 0
             for i = 0, 5 do mt = mt + (_G.minedStats and _G.minedStats[i] or 0) end
@@ -3435,7 +3461,7 @@ function oreLib.startServices()
                 kv('patrol_waypoint', oreLib.patrol.index)
                 kv('patrol_spawn_eta', math.max(0, oreLib.patrol.at - nowS))
             end
-            oreLib.summary = {ready = ready, soon = soon, mined = minedSpots, total = total}
+            oreLib.summary = {ready = ready, soon = soon, mined = minedSpots, total = total, observed = observedTimers}
             kv('hospital_guard', tobool(cfg.main.hospital) and 1 or 0)
             kv('hospital_points', #oreLib.hosp.points)
             kv('in_hospital', oreLib.hosp.isPos(px, py, pz) and 1 or 0)
@@ -3547,8 +3573,8 @@ function oreLib.render()
         if ui.autoroute.v and not ui.stats.v then
             local rx, ry = getScreenResolution()
             if osclock() - miniAt > 0.5 then
-                miniText = sfmt(u8'Таймеров руды: %d  |  скоро: %d\nМаршрут: %s',
-                    oreLib.summary.mined or 0, oreLib.summary.soon or 0,
+                miniText = sfmt(u8'Таймеры: %d (чужие ~%d)\nСкоро: %d  |  %s',
+                    oreLib.summary.mined or 0, oreLib.summary.observed or 0, oreLib.summary.soon or 0,
                     navNames[oreLib.navStats.mode] or oreLib.navStats.mode or 'patrol')
                 miniAt = osclock()
             end
@@ -3669,7 +3695,7 @@ function main()
     oreLib.startScanning()
     oreLib.startNavigation()
     oreLib.startServices()
-    print('Arizona Miner 3.3.0: Loaded successfully (/miner, /mine)')
+    print('Arizona Miner 3.3.1: Loaded successfully (/miner, /mine)')
     oreLib.render()
 end
 function hook.onSetObjectMaterial(objectId, data)
@@ -3741,6 +3767,7 @@ function hook.onDisplayGameText(style, time, text)
             lastRewardKey, lastRewardT = key, osclock()
         elseif spot.ct and spot.ct > 0 and os.time() - spot.ct <= 3 then
             spot.timer = true
+            spot.timerSource = 'confirmed'
         end
         oreDB[key].type   = typ
         oreDB[key].locked = true

@@ -63,8 +63,10 @@ class LuaContractTests(unittest.TestCase):
     def test_confirmed_mining_vs_disappearance(self) -> None:
         s = self.src
         self.assertIn("local confirmed = (lastRewardKey == k) and (nowClk - lastRewardT < 8.0)", s)
-        self.assertIn("d.timer = confirmed and true or false", s)
+        self.assertIn("d.timer = (confirmed or observed) and true or false", s)
+        self.assertIn("d.timerSource = confirmed and 'confirmed' or (observed and 'observed' or nil)", s)
         self.assertIn("if wasMined and realInterval > 30 and realInterval < 1200 then", s)
+        self.assertIn("d.timerSource ~= 'observed'", s)
 
     def test_reliable_command_queue_and_atomic_status(self) -> None:
         s = self.src
