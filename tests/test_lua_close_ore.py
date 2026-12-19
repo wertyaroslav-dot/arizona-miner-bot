@@ -139,3 +139,67 @@ class CloseOreTests(unittest.TestCase):
             with self.subTest(engine=engine.__name__):
                 lua=engine.LuaRuntime(encoding=None)
                 lua.execute(setup+planner+selector+approach+checks)
+
+    def run_recovery(self, checks):
+        try:
+            from lupa import luajit20, luajit21
+        except ImportError:
+            self.skipTest("lupa unavailable")
+        source = (Path(__file__).parents[1] / 'lua/az_miner.lua').read_bytes()
+        code = source[source.index(b'        local function runToCoord('):source.index(b'        local function walkToOre(')]
+        setup = b"""
+            abs,sqrt,mmax=math.abs,math.sqrt,math.max
+            oreLib={recovery={},navStats={},nav={},log=function() end}
+            trail={}; navBlocked={}; navBlockedVersion=0
+            MINE_ROUTE={{x=9,y=0,z=0}}
+            oreDB={ore={x=0.1,y=0,z=0,active=true}}
+            tick=0
+            function osclock() return tick/1000 end
+            function wait(ms) tick=tick+math.max(ms,50); assert(tick<=2100) end
+            function getCharCoordinates() return 0,0,0 end
+            function rememberStep() end
+            function canNavigate() return true end
+            function freshOreScan() return true end
+            function isOreOccupied() return false end
+            function stopMoving() stopped=true end
+            function nearestRouteIdx() return anchor end
+            function oreLib.nav.findReturnStep() return step,0 end
+            function closeReadyOreKey(x,y,z,r)
+                assert(r==12)
+                if tick>=spawn then return 'ore' end
+            end
+            function chooseHeading() return 1,0 end
+            function steerAndMove() return 'moving' end
+        """
+        for engine in (luajit20, luajit21):
+            with self.subTest(engine=engine.__name__):
+                engine.LuaRuntime(encoding=None).execute(setup+code+checks)
+
+    def test_return_interrupted_without_blocking_waypoint(self):
+        self.run_recovery(b"""
+            anchor=1; spawn=100
+            recoverPatrol()
+            assert(tick==150 and stopped and not recoveringRoute)
+            assert(not oreLib.recovery.active and not next(navBlocked))
+        """)
+
+    def test_trail_return_interrupted(self):
+        self.run_recovery(b"""
+            step=MINE_ROUTE[1]; spawn=100
+            recoverPatrol()
+            assert(tick==150 and stopped and not oreLib.recovery.active)
+        """)
+
+    def test_retry_sleep_wakes_on_spawn_and_keeps_backoff_otherwise(self):
+        self.run_recovery(b"""
+            spawn=300; recoverPatrol(); assert(tick==375)
+            tick=0; spawn=math.huge; recoverPatrol(); assert(tick==2000)
+        """)
+
+    def test_live_position_only_replaces_final_goal(self):
+        self.run_recovery(b"""
+            assert(runToCoord(9,0,0,1,false,'ore')=='arrived')
+            assert(tick==0)
+            function steerAndMove() return 'blocked' end
+            assert(runToCoord(9,0,0,1,false,'ore',true)=='stuck')
+        """)
