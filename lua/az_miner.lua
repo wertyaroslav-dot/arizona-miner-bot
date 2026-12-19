@@ -1,6 +1,6 @@
 script_name('Arizona Miner')
 script_authors('ownedflow / adapted for python-bot project')
-script_version('3.2.8-lua')
+script_version('3.2.9-lua')
 local imgui    = require 'imgui'
 local encoding = require 'encoding'
 local inicfg   = require 'inicfg'
@@ -2227,6 +2227,20 @@ function oreLib.nav.pickCloseOre(candidates, x, y, z, radius, now, banned, occup
     return best
 end
 
+-- Keep walking through modest turns and avoid sprint switching each frame.
+function oreLib.nav.movementDecision(alignment, wasMoving, wasSprinting, close, allowSprint, distance, sprintSafe)
+    local startAlignment = close and 0.96 or 0.94
+    local keepAlignment = close and 0.86 or 0.82
+    if alignment < (wasMoving and keepAlignment or startAlignment) then
+        return false, false
+    end
+    local sprintAlignment = wasSprinting and 0.95 or 0.985
+    local sprintDistance = wasSprinting and 4 or 6
+    local sprint = allowSprint and distance > sprintDistance
+        and alignment >= sprintAlignment and sprintSafe
+    return true, sprint
+end
+
 function oreLib.nav.findReturnStep(trail, cursor, x, y, z, laneClear)
     while cursor > 0 do
         local step = trail[cursor]
@@ -2255,7 +2269,7 @@ function oreLib.startNavigation()
         local navBlockedVersion = 0
         local orePlanCache = {}
         local trail, recoveringRoute = {}, false
-        local movingForward = false
+        local movingForward, sprinting = false, false
         local function rememberStep(x, y, z)
             if recoveringRoute then return end
             local last = trail[#trail]
@@ -2314,7 +2328,7 @@ function oreLib.startNavigation()
             end)
         end
         local function stopMoving()
-            movingForward = false
+            movingForward, sprinting = false, false
             setGameKeyState(1, 0); setGameKeyState(16, 0); setGameKeyState(2, 0)
         end
         local function recoverSideways(side)
@@ -2400,9 +2414,9 @@ function oreLib.startNavigation()
                 return 'blocked'
             end
             local alignment = faceDirection(vx, vy)
-            local minAlignment = closeApproach and (movingForward and 0.94 or 0.97)
-                or (movingForward and 0.91 or 0.96)
-            if alignment < minAlignment then
+            local walk = oreLib.nav.movementDecision(alignment, movingForward, sprinting,
+                closeApproach, false, distance, false)
+            if not walk then
                 stopMoving()
                 return 'turning'
             end
@@ -2420,11 +2434,13 @@ function oreLib.startNavigation()
                 oreLib.noteEdge(cx, cy, cz, context)
                 return 'blocked'
             end
-            local sprint = allowSprint and distance > 4 and alignment >= 0.98
+            local sprintSafe = allowSprint and distance > 4 and alignment >= 0.95
                 and oreLib.cameraStepSafe('w', 3.2)
-            movingForward = true
-            setGameKeyState(1, sprint and -255 or -128)
-            setGameKeyState(16, sprint and 1 or 0)
+            local shouldMove, nextSprint = oreLib.nav.movementDecision(alignment, movingForward, sprinting,
+                closeApproach, allowSprint, distance, sprintSafe)
+            movingForward, sprinting = shouldMove, nextSprint
+            setGameKeyState(1, sprinting and -255 or -128)
+            setGameKeyState(16, sprinting and 1 or 0)
             return 'moving'
         end
         -- Use short, checked links to the recorded route. This avoids treating
@@ -3629,7 +3645,7 @@ function main()
     oreLib.startScanning()
     oreLib.startNavigation()
     oreLib.startServices()
-    print('Arizona Miner 3.2.8: Loaded successfully (/miner, /mine)')
+    print('Arizona Miner 3.2.9: Loaded successfully (/miner, /mine)')
     oreLib.render()
 end
 function hook.onSetObjectMaterial(objectId, data)

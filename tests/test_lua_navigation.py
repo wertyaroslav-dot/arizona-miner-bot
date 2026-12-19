@@ -98,6 +98,20 @@ class NavigationTests(unittest.TestCase):
             end
         ''')
 
+    def test_small_turns_keep_walking_and_sprint_has_hysteresis(self):
+        self.run_lua(b'''
+            local move, sprint = oreLib.nav.movementDecision(0.99, false, false, false, true, 10, true)
+            assert(move and sprint)
+            move, sprint = oreLib.nav.movementDecision(0.96, true, sprint, false, true, 10, true)
+            assert(move and sprint)
+            move, sprint = oreLib.nav.movementDecision(0.90, true, sprint, false, true, 10, true)
+            assert(move and not sprint)
+            move, sprint = oreLib.nav.movementDecision(0.80, true, sprint, false, true, 10, true)
+            assert(not move and not sprint)
+            move, sprint = oreLib.nav.movementDecision(0.99, true, true, false, true, 10, false)
+            assert(move and not sprint)
+        ''')
+
     def test_return_trail_skips_unreachable_steps(self) -> None:
         self.run_lua(b'''
             local trail = {
