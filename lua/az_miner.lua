@@ -1,6 +1,6 @@
 script_name('Arizona Miner')
 script_authors('ownedflow / adapted for python-bot project')
-script_version('3.3.4-lua')
+script_version('3.3.5-lua')
 local imgui    = require 'imgui'
 local encoding = require 'encoding'
 local inicfg   = require 'inicfg'
@@ -1283,18 +1283,25 @@ function onReceivePacket(id, bs)
         print('[AutoEat] Satiety reader unavailable in this MoonLoader installation')
         return
     end
-    local offset = raknetBitStreamGetReadOffset(bs)
-    raknetBitStreamSetReadOffset(bs, 8)
-    if raknetBitStreamGetNumberOfUnreadBits(bs) >= 72 and raknetBitStreamReadInt8(bs) == 17 then
-        raknetBitStreamIgnoreBits(bs, 32)
-        local length = raknetBitStreamReadInt32(bs)
-        if length > 0 and length < 10000 and length * 8 <= raknetBitStreamGetNumberOfUnreadBits(bs) then
-            local message = raknetBitStreamReadString(bs, length)
-            local value = tonumber(message:match("event%.arizonahud%.playerSatiety'%s*,%s*`%[(%d+)%]`"))
-            if value and value <= 100 then food.value, food.at = value, osclock() end
+    local okOffset, offset = pcall(raknetBitStreamGetReadOffset, bs)
+    if not okOffset then return end
+    local ok, err = pcall(function()
+        raknetBitStreamSetReadOffset(bs, 8)
+        if raknetBitStreamGetNumberOfUnreadBits(bs) >= 72 and raknetBitStreamReadInt8(bs) == 17 then
+            raknetBitStreamIgnoreBits(bs, 32)
+            local length = raknetBitStreamReadInt32(bs)
+            if length > 0 and length < 10000 and length * 8 <= raknetBitStreamGetNumberOfUnreadBits(bs) then
+                local message = raknetBitStreamReadString(bs, length)
+                local value = tonumber(message:match("event%.arizonahud%.playerSatiety'%s*,%s*`%[(%d+)%]`"))
+                if value and value <= 100 then food.value, food.at = value, osclock() end
+            end
         end
+    end)
+    local restored = pcall(raknetBitStreamSetReadOffset, bs, offset)
+    if not ok or not restored then
+        food.packetUnavailable = true
+        print('[AutoEat] Packet reader error: ' .. tostring(err or 'restore failed'))
     end
-    raknetBitStreamSetReadOffset(bs, offset)
 end
 
 function food.tick()
@@ -1834,7 +1841,7 @@ function oreLib.initialize()
             return
         end
         local x, y, z = getCharCoordinates(PLAYER_PED)
-        out:write('version=3.3.4\n', 'time=', tostring(ostime()), '\n',
+        out:write('version=3.3.5\n', 'time=', tostring(ostime()), '\n',
             sfmt('player=%.1f,%.1f,%.1f\n', x, y, z),
             'ore_models=', oreLib.str(), '\n',
             'scan=', oreLib.scan.ok and 'ok' or 'error', '\n',
@@ -1928,6 +1935,10 @@ function oreLib.initialize()
             if sz > 3 * 1024 * 1024 then os.remove(logPath) end
         end
     end
+end
+
+function oreLib.observedTimer(distance, observedAt, now)
+    return distance <= 45 and observedAt ~= nil and now >= observedAt and now - observedAt <= 3
 end
 
 function oreLib.startScanning()
@@ -2068,7 +2079,8 @@ function oreLib.startScanning()
                                 changed = true
                             end
                             if d.timer then d.timer = false; d.timerSource = nil; changed = true end
-                            nearbyMining[k] = nil
+                            -- Keep the recent observation while the ore is still
+                            -- present; the animation can end before disappearance.
                         else
                             if wasActive == true then
                                 -- Руда была и исчезла (скан успешный). Различаем:
@@ -2076,8 +2088,7 @@ function oreLib.startScanning()
                                 -- просто исчезновение (другой игрок/десинк) -> пустая точка без прогноза.
                                 d.ct = nowS
                                 local confirmed = (lastRewardKey == k) and (nowClk - lastRewardT < 8.0)
-                                local observed = distToOre <= 45 and nearbyMining[k]
-                                    and nowClk - nearbyMining[k] <= 3
+                                local observed = oreLib.observedTimer(distToOre, nearbyMining[k], nowClk)
                                 d.timer = (confirmed or observed) and true or false
                                 d.timerSource = confirmed and 'confirmed' or (observed and 'observed' or nil)
                                 if observed and not confirmed then
@@ -2094,6 +2105,7 @@ function oreLib.startScanning()
                         end
                     else
                         d.active = false
+                        nearbyMining[k] = nil
                     end
                 end
                 if changed then dbSaveDebounced() end
@@ -3615,7 +3627,10 @@ end
 
 function onScriptTerminate(script, quitGame)
     if script == thisScript() then
+        pcall(oreLib.releaseInput)
         pcall(oreLib.infiniteRun.update, false)
+        if dbSavePending then pcall(dbSave) end
+        pcall(oreLib.flushLog)
     end
 end
 
@@ -3770,7 +3785,7 @@ function main()
     oreLib.startScanning()
     oreLib.startNavigation()
     oreLib.startServices()
-    print('Arizona Miner 3.3.4: Loaded successfully (/miner, /mine)')
+    print('Arizona Miner 3.3.5: Loaded successfully (/miner, /mine)')
     oreLib.render()
 end
 function hook.onSetObjectMaterial(objectId, data)

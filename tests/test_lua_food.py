@@ -3,6 +3,31 @@ import unittest
 from pathlib import Path
 
 class FoodTests(unittest.TestCase):
+    def test_malformed_packet_restores_offset(self):
+        try:
+            from lupa import luajit20, luajit21
+        except ImportError:
+            self.skipTest('lupa unavailable')
+        source = (Path(__file__).parents[1] / 'lua/az_miner.lua').read_bytes()
+        packet = source[source.index(b'function onReceivePacket('):source.index(b'function food.tick(')]
+        for engine in (luajit20, luajit21):
+            lua=engine.LuaRuntime(encoding=None)
+            lua.execute(b"""
+                food={enabled={v=true}}
+                function print() end
+                offset=13
+                function raknetBitStreamGetReadOffset() return offset end
+                function raknetBitStreamSetReadOffset(_,v) offset=v end
+                function raknetBitStreamGetNumberOfUnreadBits() return 1000 end
+                function raknetBitStreamIgnoreBits() end
+                function raknetBitStreamReadInt8() return 17 end
+                function raknetBitStreamReadInt32() return 20 end
+                function raknetBitStreamReadString() error('bad packet') end
+            """+packet+b"""
+                onReceivePacket(220,0)
+                assert(offset==13 and food.packetUnavailable)
+            """)
+
     def test_enable_uses_previous_hud_update(self):
         try:
             from lupa import luajit20, luajit21
