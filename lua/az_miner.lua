@@ -1,6 +1,6 @@
 script_name('Arizona Miner')
 script_authors('ownedflow / adapted for python-bot project')
-script_version('3.2.7-lua')
+script_version('3.2.8-lua')
 local imgui    = require 'imgui'
 local encoding = require 'encoding'
 local inicfg   = require 'inicfg'
@@ -1981,6 +1981,9 @@ function oreLib.startScanning()
                             if wasActive ~= true then
                                 d.spawnAt = nowClk
                                 routeBanned[k] = nil
+                                if distToOre <= 12 then
+                                    oreLib.log(sfmt('[SPAWN] %s distance=%.1f dz=%.1f', k, distToOre, d.z - pz))
+                                end
                             end
                             d.ls = nowS
                             if d.ct ~= 0 then
@@ -2397,7 +2400,7 @@ function oreLib.startNavigation()
                 return 'blocked'
             end
             local alignment = faceDirection(vx, vy)
-            local minAlignment = closeApproach and (movingForward and 0.97 or 0.985)
+            local minAlignment = closeApproach and (movingForward and 0.94 or 0.97)
                 or (movingForward and 0.91 or 0.96)
             if alignment < minAlignment then
                 stopMoving()
@@ -2417,7 +2420,7 @@ function oreLib.startNavigation()
                 oreLib.noteEdge(cx, cy, cz, context)
                 return 'blocked'
             end
-            local sprint = allowSprint and distance > 6 and alignment >= 0.98
+            local sprint = allowSprint and distance > 4 and alignment >= 0.98
                 and oreLib.cameraStepSafe('w', 3.2)
             movingForward = true
             setGameKeyState(1, sprint and -255 or -128)
@@ -2426,14 +2429,18 @@ function oreLib.startNavigation()
         end
         -- Use short, checked links to the recorded route. This avoids treating
         -- an ore across a cliff as a nearby target just because XY is close.
-        local function laneClear(x, y, z, tx, ty, tz, withObjects)
+        local function laneClear(x, y, z, tx, ty, tz, withObjects, oreTarget)
             if abs(tz - z) > 1.8 then return false end
             local dx, dy = tx - x, ty - y
             local distance = sqrt(dx * dx + dy * dy)
             if distance < 0.2 then return true end
             dx, dy = dx / distance, dy / distance
-            return rayClearAhead(x, y, z, dx, dy, mmax(0.1, distance - 0.5), withObjects)
-                and oreLib.groundCorridor(x, y, z, dx, dy, distance)
+            -- Ore targets only require reaching mining distance. Probing inside
+            -- the rock often reports no floor or a wall at the target itself.
+            local probeDistance = oreTarget and mmax(0, distance - 1.8) or distance
+            if probeDistance <= 0.2 then return true end
+            return rayClearAhead(x, y, z, dx, dy, probeDistance, withObjects)
+                and oreLib.groundCorridor(x, y, z, dx, dy, probeDistance)
         end
         local lastFullSearch = -math.huge
         local function closeReadyOreKey(px, py, pz, radius, exclude)
@@ -2447,7 +2454,9 @@ function oreLib.startNavigation()
                 routeBanned, function(ore)
                     if not chars then chars = getAllChars() end
                     return isOreOccupied(ore.x, ore.y, ore.z, chars)
-                end, laneClear, exclude)
+                end, function(x, y, z, tx, ty, tz, objects)
+                    return laneClear(x, y, z, tx, ty, tz, objects, true)
+                end, exclude)
         end
         local function nearbyReadyOreKey(px, py, pz, radius)
             if not freshOreScan() then return nil end
@@ -2486,7 +2495,7 @@ function oreLib.startNavigation()
                         -- Cap expensive raycasts per frame; rejected spots stay cached.
                         if newChecks >= 3 then break end
                         newChecks = newChecks + 1
-                        if item.distance <= 20 and laneClear(px, py, pz, d.x, d.y, d.z, false) then
+                        if item.distance <= 20 and laneClear(px, py, pz, d.x, d.y, d.z, false, true) then
                             plan = {mode = 'direct', score = item.distance}
                         else
                             if not entries then
@@ -2540,8 +2549,8 @@ function oreLib.startNavigation()
                     end
                     if retarget and target then
                         local targetDistance = getDist(cx, cy, cz, target.x, target.y, target.z)
-                        if targetDistance > 7 then
-                            local closeOre = closeReadyOreKey(cx, cy, cz, 5, targetKey)
+                        if targetDistance > 3.5 then
+                            local closeOre = closeReadyOreKey(cx, cy, cz, math.min(8, targetDistance - 2), targetKey)
                             if closeOre then
                                 stopMoving()
                                 oreLib.log('[TARGET] nearby spawn interrupts distant approach: ' .. closeOre)
@@ -2563,7 +2572,7 @@ function oreLib.startNavigation()
                 else
                     local context = targetKey and 'ore' or 'return'
                     local vx, vy = chooseHeading(cx, cy, cz, dx, dy, not closeApproach, distance, context, closeApproach)
-                    local movement = steerAndMove(cx, cy, cz, vx, vy, distance, not closeApproach, context, closeApproach)
+                    local movement = steerAndMove(cx, cy, cz, vx, vy, distance, distance > 4, context, closeApproach)
                     if movement == 'blocked' then return 'stuck' end
                 end
 
@@ -2628,7 +2637,10 @@ function oreLib.startNavigation()
             for retry = 1, 2 do
                 local px, py, pz = getCharCoordinates(PLAYER_PED)
                 local plan = oreLib.nav.planOre(MINE_ROUTE, px, py, pz, d,
-                    laneClear, navBlocked, osclock())
+                    function(x, y, z, tx, ty, tz, objects)
+                        local target = not objects and getDist(tx, ty, tz, d.x, d.y, d.z) < 0.1
+                        return laneClear(x, y, z, tx, ty, tz, objects, target)
+                    end, navBlocked, osclock())
                 if not plan then break end
                 oreLib.navStats.mode = plan.mode
                 oreLib.navStats.selected = oreLib.navStats.selected + 1
@@ -3617,7 +3629,7 @@ function main()
     oreLib.startScanning()
     oreLib.startNavigation()
     oreLib.startServices()
-    print('Arizona Miner 3.2.7: Loaded successfully (/miner, /mine)')
+    print('Arizona Miner 3.2.8: Loaded successfully (/miner, /mine)')
     oreLib.render()
 end
 function hook.onSetObjectMaterial(objectId, data)

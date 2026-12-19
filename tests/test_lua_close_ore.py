@@ -4,6 +4,26 @@ from pathlib import Path
 
 
 class CloseOreTests(unittest.TestCase):
+    def test_ore_probe_stops_before_rock_but_route_checks_full_length(self):
+        try:
+            from lupa import luajit20, luajit21
+        except ImportError:
+            self.skipTest('lupa unavailable')
+        source = (Path(__file__).parents[1] / 'lua/az_miner.lua').read_bytes()
+        lane = source[source.index(b'        local function laneClear('):source.index(b'        local lastFullSearch')]
+        for engine in (luajit20, luajit21):
+            lua = engine.LuaRuntime(encoding=None)
+            lua.execute(b"""
+                abs,sqrt,mmax=math.abs,math.sqrt,math.max
+                oreLib={groundCorridor=function(x,y,z,dx,dy,d) return d<=2.3 end}
+                function rayClearAhead(x,y,z,dx,dy,d) return d<=2.3 end
+            """+lane+b"""
+                assert(laneClear(0,0,0,4,0,0,false,true))
+                assert(not laneClear(0,0,0,4,0,0,true,false))
+                assert(not laneClear(0,0,0,4,0,0,false,false))
+                assert(not laneClear(0,0,0,4,0,3,false,true))
+            """)
+
     def test_spawn_bypasses_cached_failure_and_interrupts_waypoint(self):
         try:
             from lupa import luajit20, luajit21
