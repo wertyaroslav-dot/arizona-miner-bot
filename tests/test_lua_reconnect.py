@@ -166,3 +166,37 @@ class ReconnectTests(unittest.TestCase):
             assert(ui.bot_paused and sent==1)
             state=0;tick(20);tick(1000);assert(attempts==0)
         """)
+
+    def test_long_restart_and_normal_limit_after_recovery(self):
+        for minute in (10, 20, 45, 120):
+            with self.subTest(minutes=minute):
+                self.simulate(b"""
+                    local up=7200+60*%d
+                    tick(7100); state=0; tick(7200)
+                    local last
+                    for t=7201,up+120 do
+                        local before=attempts
+                        tick(t)
+                        if attempts>before then
+                            if not last then assert(t==7380)
+                            else assert(t-last==(before<=30 and 60 or 120)) end
+                            last=t
+                            if t>=up then break end
+                        end
+                    end
+                    assert(last>=up and attempts>6 and r.restart)
+                    state=3;arrived=true;tick(last+1);tick(last+4)
+                    assert(not r.blocked and not r.restart and r.attempts==0)
+                    state=0;tick(20000)
+                    for i=1,10 do tick(20000+i*150) end
+                    assert(r.attempts==6 and r.state=='limit')
+                """ % minute)
+
+    def test_late_disconnect_and_cancellation(self):
+        self.simulate(b"""
+            tick(7700); state=0;tick(7800)
+            for i=1,12 do tick(7800+i*60) end
+            assert(r.restart and attempts==12)
+            ui.bot_paused=true;tick(8600);tick(9000)
+            assert(not r.pending and not r.restart and attempts==12)
+        """)

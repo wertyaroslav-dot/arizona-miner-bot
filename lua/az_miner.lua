@@ -1,6 +1,6 @@
 script_name('Arizona Miner')
 script_authors('ownedflow / adapted for python-bot project')
-script_version('3.4.0-lua')
+script_version('3.4.1-lua')
 local imgui    = require 'imgui'
 local encoding = require 'encoding'
 local inicfg   = require 'inicfg'
@@ -1337,8 +1337,8 @@ oreLib.link = {
 function oreLib.restartDelay(now, localTime)
     local t = os.date(localTime and '*t' or '!*t', now + (localTime and 0 or 10800))
     local sec = t.hour*3600+t.min*60+t.sec
-    if sec >= 17940 and sec < 18180 then return 18180-sec end
-    return 0
+    -- Classify the outage once. Crossing 06:00 must not exhaust the retry budget.
+    return sec >= 17940 and math.max(0,18180-sec) or 0, sec >= 17940 and sec < 21600
 end
 
 -- Flight runs only during return from a lost connection.
@@ -1467,7 +1467,7 @@ function oreLib.linkTick(now)
     if not enabled then
         r.pending,r.sent,r.stable,r.armed=false,false,nil,false
         r.flying=nil
-        r.attempts=0
+        r.attempts,r.restart=0,false
     end
     if not online then
         if r.state~='offline' and (not r.blocked or r.armed) then
@@ -1483,18 +1483,23 @@ function oreLib.linkTick(now)
         if r.armed and enabled then
             r.pending,r.armed,r.sent=true,false,false
             r.joinAt=nil
+            r.restart=false
             r.nextAt=now+10
             oreLib.log('[LINK] disconnected')
         end
         if not r.pending then r.state='offline'; return end
-        local delay=oreLib.restartDelay(now,r.localTime.v)
+        local delay,window=oreLib.restartDelay(now,r.localTime.v)
+        if window and not r.restart and r.attempts<6 then
+            r.restart=true
+            oreLib.log('[LINK] extended restart retries enabled')
+        end
         if delay>0 then
             r.nextAt=math.max(r.nextAt,now+delay)
             r.state='restart'
             return
         end
         if not r.host or not sampConnectToServer then r.state='unsupported'; return end
-        if r.attempts>=6 then r.state='limit'; return end
+        if not r.restart and r.attempts>=6 then r.state='limit'; return end
         r.state='retry'
         if now<r.nextAt then return end
         if state==2 or state==4 then
@@ -1503,7 +1508,9 @@ function oreLib.linkTick(now)
         end
         r.joinAt=nil
         r.attempts=r.attempts+1
-        r.nextAt=now+math.min(120,15*2^(r.attempts-1))
+        local backoff=r.restart and (r.attempts<=30 and 60 or 120)
+            or math.min(120,15*2^(r.attempts-1))
+        r.nextAt=now+backoff
         local ok,result=pcall(sampConnectToServer,r.host,r.port)
         oreLib.log('[LINK] retry '..r.attempts..' request='..tostring(ok and result~=false))
         return
@@ -1544,6 +1551,7 @@ function oreLib.linkTick(now)
             return
         end
         oreLib.log('[LINK] mine reached')
+        r.restart=false
         r.pending,r.sent,r.attempts,r.stable=false,false,0,nil
         oreLib.scan.lastOkAt=0
     end
@@ -1561,7 +1569,7 @@ function oreLib.linkMenu()
     if uiToggle(u8'Время компьютера вместо МСК',r.localTime) then
         cfg.adv.restart_local=r.localTime.v; saveCfg()
     end
-    imgui.TextWrapped(u8'Рестарт в 05:00. Повторный вход при обрыве с 04:59 отложен до 05:03.')
+    imgui.TextWrapped(u8'Рестарт в 05:00. С 04:59 до 05:03 пауза, затем повтор каждые 1–2 минуты до входа.')
     if uiToggle(u8'Перелёт на шахту после входа',r.flight) then
         cfg.adv.return_flight=r.flight.v
         saveCfg()
@@ -1573,7 +1581,13 @@ function oreLib.linkMenu()
         retry=u8'Повторное подключение',limit=u8'Лимит попыток',spawn=u8'Ожидание входа',
         travel=u8'Ожидание прибытия на шахту',online=u8'В игре',server=u8'Проверьте сервер',
         unsupported=u8'Недоступно подключение через SAMPFUNCS',error=u8'Ошибка подключения'}
-    imgui.TextColored(r.blocked and COL_WARN or COL_OK,(labels[r.state] or r.state)..'   '..r.attempts..'/6')
+    local label=labels[r.state] or r.state
+    if r.state=='retry' or r.state=='restart' then
+        local remaining=math.max(0,r.nextAt-ostime())
+        label=label..sfmt(u8'   Попыток: %d',r.attempts)..(r.restart and '' or '/6')
+        if remaining>0 then label=label..sfmt(u8'   Через %d с',remaining) end
+    end
+    imgui.TextColored(r.blocked and COL_WARN or COL_OK,label)
 end
 
 function oreLib.setSession(on)
@@ -1657,7 +1671,7 @@ function imgui.OnDrawFrame()
     local w,h = math.min(810,sw-32), math.min(620,sh-48)
     imgui.SetNextWindowSize(imgui.ImVec2(w,h), imgui.Cond.FirstUseEver)
     imgui.SetNextWindowPos(imgui.ImVec2(floor((sw-w)/2),floor((sh-h)/2)),imgui.Cond.FirstUseEver)
-    if imgui.Begin('ARIZONA MINER    /    3.4.0###miner_dashboard', ui.window, imgui.WindowFlags.NoCollapse) == false then
+    if imgui.Begin('ARIZONA MINER    /    3.4.1###miner_dashboard', ui.window, imgui.WindowFlags.NoCollapse) == false then
         imgui.End()
         return
     end
@@ -2105,7 +2119,7 @@ function oreLib.initialize()
             return
         end
         local x, y, z = getCharCoordinates(PLAYER_PED)
-        out:write('version=3.4.0\n', 'time=', tostring(ostime()), '\n',
+        out:write('version=3.4.1\n', 'time=', tostring(ostime()), '\n',
             sfmt('player=%.1f,%.1f,%.1f\n', x, y, z),
             'ore_models=', oreLib.str(), '\n',
             'scan=', oreLib.scan.ok and 'ok' or 'error', '\n',
@@ -3941,6 +3955,7 @@ function oreLib.startServices()
             kv('spawn_samples', spawnSamples.count)
             kv('connection',oreLib.link.state)
             kv('reconnect_attempts',oreLib.link.attempts)
+            kv('restart_retries',oreLib.link.restart and 1 or 0)
             kv('scan', oreLib.scan.ok and 'ok' or 'error')
             kv('scan_ok_at', floor(oreLib.scan.lastOkAt or 0))
             if oreLib.scan.error then kv('scan_error', oreLib.scan.error) end
@@ -4223,7 +4238,7 @@ function main()
     oreLib.startScanning()
     oreLib.startNavigation()
     oreLib.startServices()
-    print('Arizona Miner 3.4.0: Loaded successfully (/miner, /mine)')
+    print('Arizona Miner 3.4.1: Loaded successfully (/miner, /mine)')
     oreLib.render()
 end
 function hook.onSetObjectMaterial(objectId, data)
