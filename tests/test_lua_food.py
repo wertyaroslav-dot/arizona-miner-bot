@@ -34,7 +34,7 @@ class FoodTests(unittest.TestCase):
         except ImportError:
             self.skipTest("lupa unavailable")
         source = (Path(__file__).parents[1] / 'lua/az_miner.lua').read_bytes()
-        section = source[source.index(b'local food = {'):source.index(b'function imgui.OnDrawFrame()')]
+        section = source[source.index(b'local food = {'):source.index(b'oreLib.link = {')]
         for engine in (luajit20, luajit21):
             lua = engine.LuaRuntime(encoding=None)
             lua.execute(b"""

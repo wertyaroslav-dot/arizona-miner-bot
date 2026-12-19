@@ -23,7 +23,7 @@ function no() return false end
 function yes() return true end
 isCharDead,isCharInAnyCar,sampIsChatInputActive,sampIsDialogActive,isPauseMenuActive=no,no,no,no,no
 freshOreScan,isOreOccupied,processLineOfSight=yes,no,no
-oreLib={scan={lastOkAt=1},navStats={selected=0,pathMeters=0,replans=0},recovery={untilAt=0},
+oreLib={link={blocked=false},scan={lastOkAt=1},navStats={selected=0,pathMeters=0,replans=0},recovery={untilAt=0},
     log=function() end, groundCorridor=yes, cameraStepSafe=yes, playerUnsteady=no, noteEdge=no}
 function getDist(x,y,z,a,b,c) return sqrt((x-a)^2+(y-b)^2+(z-c)^2) end
 function getAllChars() return {} end

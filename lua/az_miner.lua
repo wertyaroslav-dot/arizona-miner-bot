@@ -1,6 +1,6 @@
 script_name('Arizona Miner')
 script_authors('ownedflow / adapted for python-bot project')
-script_version('3.3.9-lua')
+script_version('3.4.0-lua')
 local imgui    = require 'imgui'
 local encoding = require 'encoding'
 local inicfg   = require 'inicfg'
@@ -86,6 +86,9 @@ local cfgDefault = {
     adv = {
         esp_smart = false,
         autoroute = false,
+        reconnect = true,
+        restart_local = false,
+        return_flight = false,
         forecast_patrol = true,
         turn_rate = 140,
         autohop = false,
@@ -1324,7 +1327,257 @@ function food.tick()
     end
 end
 
+-- Only arm after an actual in-game spawn. Never store account credentials.
+oreLib.link = {
+    enabled=imgui.ImBool(tobool(cfg.adv.reconnect)),
+    flight=imgui.ImBool(tobool(cfg.adv.return_flight)),
+    localTime=imgui.ImBool(tobool(cfg.adv.restart_local)),
+    blocked=true, state='startup', attempts=0
+}
+function oreLib.restartDelay(now, localTime)
+    local t = os.date(localTime and '*t' or '!*t', now + (localTime and 0 or 10800))
+    local sec = t.hour*3600+t.min*60+t.sec
+    if sec >= 17940 and sec < 18180 then return 18180-sec end
+    return 0
+end
+
+-- Flight runs only during return from a lost connection.
+function oreLib.flightVector(x,y,z,target,altitude,phase)
+    local dx,dy=target.x-x,target.y-y
+    local dist=math.sqrt(dx*dx+dy*dy)
+    if phase=='rise' and z>=altitude-1 then phase='cruise' end
+    if phase=='cruise' and dist<=1.2 then phase='land' end
+    local function limit(v,m) return math.max(-m,math.min(m,v)) end
+    local scale=phase=='rise' and 0 or math.min(0.055,0.65/math.max(dist,0.001))
+    local dz=phase=='land' and target.z-z or altitude-z
+    local speed=phase=='land' and (dz < -8 and 0.26 or 0.075) or 0.36
+    return dx*scale,dy*scale,limit(dz*0.06,speed),phase
+end
+
+function oreLib.lockFlight(reason)
+    local r=oreLib.link
+    r.flying,r.pending,r.armed=nil,false,false
+    r.locked,r.blocked,r.state=true,true,'locked'
+    r.flight.v=false
+    cfg.adv.return_flight=false
+    ui.bot_paused=true
+    oreLib.releaseInput()
+    oreLib.log('[LINK] automatic return stopped: '..reason)
+    saveCfg()
+end
+
+function oreLib.flightStep(now)
+    local r=oreLib.link
+    if not r.flying then return end
+    if sampGetGamestate()~=3 then oreLib.lockFlight('disconnect');return end
+    if not doesCharExist(PLAYER_PED) or not sampIsLocalPlayerSpawned()
+        or isCharDead(PLAYER_PED) or isCharInAnyCar(PLAYER_PED) then
+        r.flying=nil
+        return
+    end
+    local f=r.flying
+    local x,y,z=getCharCoordinates(PLAYER_PED)
+    if f.lastX and (x-f.lastX)^2+(y-f.lastY)^2+(z-f.lastZ)^2>225 then
+        oreLib.lockFlight('position jump')
+        return
+    end
+    f.lastX,f.lastY,f.lastZ=x,y,z
+    local function stop(reason)
+        r.flying=nil
+        r.state=reason
+        oreLib.log('[LINK] flight '..reason)
+        setCharVelocity(PLAYER_PED,0,0,0)
+    end
+    if getActiveInterior()~=0 then stop('interior');return end
+    if not r.pending or not r.flight.v or not r.enabled.v or ui.bot_paused or oreLib.stop.reason
+        or not (ui.autoroute.v or ui.automine.v) or now-f.start>240 then
+        f.phase='abort'
+    end
+    local vx,vy,vz,phase=oreLib.flightVector(x,y,z,f.target,f.altitude,f.phase)
+    f.phase=phase
+    r.state=phase
+    local function hit(tx,ty,tz)
+        return processLineOfSight(x,y,z,tx,ty,tz,true,true,false,true,false,false,false,false)
+    end
+    if phase=='abort' then
+        if hit(x,y,z-1.35) or z < -90 or now-f.start>330 then stop('obstacle');return end
+        setCharVelocity(PLAYER_PED,0,0,hit(x,y,z-6) and -0.06 or -0.19)
+        return
+    end
+    if phase=='land' and hit(x,y,z-1.35) then
+        stop(math.abs(z-f.target.z)<2 and 'landed' or 'obstacle')
+        return
+    end
+    if phase=='land' and z<f.target.z-0.8 then stop('obstacle');return end
+    if phase~='land' and hit(x+vx*12,y+vy*12,z+vz*12+0.6) then
+        f.phase='abort'
+        setCharVelocity(PLAYER_PED,0,0,0)
+        return
+    end
+    if phase=='land' and hit(x,y,z-6) then vz=math.max(vz,-0.06) end
+    if now-f.sample>=4 then
+        local moved=(x-f.x)^2+(y-f.y)^2+(z-f.z)^2
+        if moved<0.25 then f.phase='abort';return end
+        f.x,f.y,f.z,f.sample=x,y,z,now
+    end
+    setCharVelocity(PLAYER_PED,vx,vy,vz)
+end
+
+function oreLib.beginFlight(now,x,y,z)
+    local r=oreLib.link
+    if not setCharVelocity or not getActiveInterior then r.state='unsupported';return end
+    if getActiveInterior()~=0 then r.state='interior';return end
+    local target=MINE_ROUTE[1]
+    if not target or not oreLib.inMine(target.x,target.y,target.z) then r.state='travel';return end
+    local altitude=math.max(z+12,155)
+    r.sent=true
+    if processLineOfSight(x,y,z+0.4,x,y,altitude,true,true,false,true,false,false,false,false) then
+        r.state='obstacle'
+        return
+    end
+    r.flying={phase='rise',target=target,altitude=altitude,start=now,sample=now,x=x,y=y,z=z}
+    r.state='rise'
+    oreLib.log('[LINK] flight started')
+end
+
+function oreLib.arrivedAtMine(x,y,z)
+    if not oreLib.inMine(x,y,z) or oreLib.playerUnsteady() then return false end
+    for _,wp in ipairs(MINE_ROUTE) do
+        if math.abs(wp.z-z)<2 and (x-wp.x)^2+(y-wp.y)^2<=100 then
+            return processLineOfSight(x,y,z+0.25,x,y,z-1.6,true,false,false,true,false,false,false,false)
+        end
+    end
+    return false
+end
+
+function oreLib.linkTick(now)
+    local r=oreLib.link
+    if r.locked then return end
+    local state=sampGetGamestate()
+    local online=state==3
+    if not online and r.flying then oreLib.lockFlight('disconnect');return end
+    local ready=online and doesCharExist(PLAYER_PED)
+        and (not sampIsLocalPlayerSpawned or sampIsLocalPlayerSpawned())
+    local enabled=r.enabled.v and (ui.autoroute.v or ui.automine.v)
+        and not ui.bot_paused and not oreLib.stop.reason
+    if r.flying and online and ready and (not enabled or not r.flight.v) then
+        r.flying.phase='abort'
+        return
+    end
+    if not enabled then
+        r.pending,r.sent,r.stable,r.armed=false,false,nil,false
+        r.flying=nil
+        r.attempts=0
+    end
+    if not online then
+        if r.state~='offline' and (not r.blocked or r.armed) then
+            oreLib.releaseInput()
+            food.step,food.value=nil,nil
+            oreLib.scan.ok,oreLib.scan.lastOkAt=false,0
+            for _,d in pairs(oreDB) do d.active=false end
+            if dbSavePending then dbSavePending=not dbSave() end
+        end
+        r.blocked=true
+        r.flying=nil
+        r.stable=nil
+        if r.armed and enabled then
+            r.pending,r.armed,r.sent=true,false,false
+            r.joinAt=nil
+            r.nextAt=now+10
+            oreLib.log('[LINK] disconnected')
+        end
+        if not r.pending then r.state='offline'; return end
+        local delay=oreLib.restartDelay(now,r.localTime.v)
+        if delay>0 then
+            r.nextAt=math.max(r.nextAt,now+delay)
+            r.state='restart'
+            return
+        end
+        if not r.host or not sampConnectToServer then r.state='unsupported'; return end
+        if r.attempts>=6 then r.state='limit'; return end
+        r.state='retry'
+        if now<r.nextAt then return end
+        if state==2 or state==4 then
+            r.joinAt=r.joinAt or now
+            if now-r.joinAt<60 then return end
+        end
+        r.joinAt=nil
+        r.attempts=r.attempts+1
+        r.nextAt=now+math.min(120,15*2^(r.attempts-1))
+        local ok,result=pcall(sampConnectToServer,r.host,r.port)
+        oreLib.log('[LINK] retry '..r.attempts..' request='..tostring(ok and result~=false))
+        return
+    end
+    if not ready then
+        if not r.blocked then oreLib.releaseInput() end
+        r.flying=nil
+        r.blocked,r.stable,r.state=true,nil,'spawn'
+        return
+    end
+    local host,port
+    if enabled and (r.pending or not r.armed) and sampGetCurrentServerAddress then
+        host,port=sampGetCurrentServerAddress()
+        port=tonumber(port)
+        if not host or host=='' or not port or port<=0 then host=nil end
+    end
+    if r.pending then
+        r.blocked=true
+        if not host or host~=r.host or port~=r.port then
+            r.flying=nil
+            r.state='server'
+            if host then ui.bot_paused=true; r.pending=false end
+            return
+        end
+        if sampIsDialogActive() or sampIsChatInputActive() or isPauseMenuActive()
+            or isCharDead(PLAYER_PED) or isCharInAnyCar(PLAYER_PED) then
+            r.state,r.stable='spawn',nil
+            return
+        end
+        r.stable=r.stable or now
+        if now-r.stable<3 then r.state='spawn'; return end
+        local x,y,z=getCharCoordinates(PLAYER_PED)
+        if not sampIsLocalPlayerSpawned then r.state='unsupported'; return end
+        if r.flying then return end
+        if not oreLib.arrivedAtMine(x,y,z) then
+            if not r.flight.v then r.state='travel'
+            elseif not r.sent then oreLib.beginFlight(now,x,y,z) end
+            return
+        end
+        oreLib.log('[LINK] mine reached')
+        r.pending,r.sent,r.attempts,r.stable=false,false,0,nil
+        oreLib.scan.lastOkAt=0
+    end
+    if enabled and not r.armed and host then
+        r.host,r.port,r.armed=host,port,true
+    end
+    r.blocked=false
+    r.state=enabled and (not r.host or not sampConnectToServer) and 'unsupported' or 'online'
+end
+
+function oreLib.linkMenu()
+    local r=oreLib.link
+    if uiToggle(u8'Автореконнект',r.enabled) then cfg.adv.reconnect=r.enabled.v; saveCfg() end
+    if not r.enabled.v then return end
+    if uiToggle(u8'Время компьютера вместо МСК',r.localTime) then
+        cfg.adv.restart_local=r.localTime.v; saveCfg()
+    end
+    imgui.TextWrapped(u8'Рестарт в 05:00. Повторный вход при обрыве с 04:59 отложен до 05:03.')
+    if uiToggle(u8'Перелёт на шахту после входа',r.flight) then
+        cfg.adv.return_flight=r.flight.v
+        saveCfg()
+    end
+    imgui.TextWrapped(u8'Полёт может привести к блокировке аккаунта. При разрыве в полёте или скачке координат возврат отключится.')
+    local labels={locked=u8'Возврат остановлен. Нажмите Стоп, затем Запустить',abort=u8'Аварийное снижение',rise=u8'Взлёт',cruise=u8'Полёт к шахте',land=u8'Снижение',
+        landed=u8'Проверка посадки',interior=u8'Выйдите из интерьера',
+        obstacle=u8'Путь закрыт. Доберитесь до шахты вручную',startup=u8'Запуск',offline=u8'Нет соединения',restart=u8'Рестарт сервера',
+        retry=u8'Повторное подключение',limit=u8'Лимит попыток',spawn=u8'Ожидание входа',
+        travel=u8'Ожидание прибытия на шахту',online=u8'В игре',server=u8'Проверьте сервер',
+        unsupported=u8'Недоступно подключение через SAMPFUNCS',error=u8'Ошибка подключения'}
+    imgui.TextColored(r.blocked and COL_WARN or COL_OK,(labels[r.state] or r.state)..'   '..r.attempts..'/6')
+end
+
 function oreLib.setSession(on)
+    oreLib.link.locked=false
     ui.autoroute.v = on; ui.automine.v = on
     cfg.adv.autoroute = on; cfg.main.automine = on; saveCfg()
     oreLib.recovery.untilAt = 0
@@ -1404,7 +1657,7 @@ function imgui.OnDrawFrame()
     local w,h = math.min(810,sw-32), math.min(620,sh-48)
     imgui.SetNextWindowSize(imgui.ImVec2(w,h), imgui.Cond.FirstUseEver)
     imgui.SetNextWindowPos(imgui.ImVec2(floor((sw-w)/2),floor((sh-h)/2)),imgui.Cond.FirstUseEver)
-    if imgui.Begin('ARIZONA MINER    /    3.3.9###miner_dashboard', ui.window, imgui.WindowFlags.NoCollapse) == false then
+    if imgui.Begin('ARIZONA MINER    /    3.4.0###miner_dashboard', ui.window, imgui.WindowFlags.NoCollapse) == false then
         imgui.End()
         return
     end
@@ -1495,6 +1748,8 @@ function imgui.OnDrawFrame()
         imgui.PopItemWidth()
     elseif activeTab == 3 then
         -- ===== Авто =====
+        oreLib.linkMenu()
+        imgui.Separator()
         if uiToggle(u8'Авто-маршрут', ui.autoroute) then cfg.adv.autoroute = ui.autoroute.v; saveCfg() end
         local forecast = oreLib.forecastToggle
         if uiToggle(u8'Патруль по таймерам руды', forecast) then
@@ -1850,7 +2105,7 @@ function oreLib.initialize()
             return
         end
         local x, y, z = getCharCoordinates(PLAYER_PED)
-        out:write('version=3.3.9\n', 'time=', tostring(ostime()), '\n',
+        out:write('version=3.4.0\n', 'time=', tostring(ostime()), '\n',
             sfmt('player=%.1f,%.1f,%.1f\n', x, y, z),
             'ore_models=', oreLib.str(), '\n',
             'scan=', oreLib.scan.ok and 'ok' or 'error', '\n',
@@ -1861,7 +2116,7 @@ function oreLib.initialize()
         local ring, count = {}, 0
         if log then
             for line in log:lines() do
-                if line:find('[ORE-CHECK]', 1, true) or line:find('[SPAWN]', 1, true)
+                if line:find('[LINK]', 1, true) or line:find('[ORE-CHECK]', 1, true) or line:find('[SPAWN]', 1, true)
                     or line:find('[TARGET]', 1, true) or line:find('[SCAN]', 1, true)
                     or line:find('[EDGE]', 1, true) or line:find('[NAV]', 1, true) then
                     count = count + 1
@@ -1960,6 +2215,10 @@ function oreLib.startScanning()
         local sfmt = string.format
         while true do
             wait(ui.autoroute.v and not ui.bot_paused and 90 or 500)
+            while oreLib.link.blocked do
+                nearTrack,nearbyMining,prevMining,prevPx,prevPy={},{},false,nil,nil
+                wait(250)
+            end
             local pool = getObjectPool()
             local curNear = {}
             local ppx, ppy, ppz = getCharCoordinates(PLAYER_PED)
@@ -2134,6 +2393,7 @@ function oreLib.startScanning()
         local lastMine, lastAnimationAt = 0, -math.huge
         while true do
             wait(50)
+            while oreLib.link.blocked do wait(250) end
             local now = osclock()
             if ui.automine.v and not ui.autoroute.v and isCharPlayingAnim(PLAYER_PED, 'BOMBER_plant') then
                 lastAnimationAt = now
@@ -2424,7 +2684,7 @@ function oreLib.startNavigation()
             end
         end
         local function routeAllowed()
-            return ui.autoroute.v and not food.step and not ui.bot_paused and not isCharDead(PLAYER_PED)
+            return not oreLib.link.blocked and ui.autoroute.v and not food.step and not ui.bot_paused and not isCharDead(PLAYER_PED)
                 and not isCharInAnyCar(PLAYER_PED) and not sampIsChatInputActive()
                 and not sampIsDialogActive() and not isPauseMenuActive()
         end
@@ -3401,6 +3661,7 @@ function oreLib.startNavigation()
         local anchorX, anchorY, anchorZ, idleSince = nil, nil, nil, nil
         while true do
             wait(120)
+            while oreLib.link.blocked do wait(250) end
             local ok, err = pcall(function()
                 if ui.bot_paused or oreLib.stop.reason or isCharDead(PLAYER_PED) or isCharInAnyCar(PLAYER_PED) then
                     anchorX, anchorY, anchorZ, idleSince = nil, nil, nil, nil
@@ -3451,6 +3712,7 @@ function oreLib.startServices()
     lua_thread.create(function()
         while true do
             wait(300)
+            while oreLib.link.blocked do wait(250) end
             food.tick()
             if recording and not isCharDead(PLAYER_PED) then
                 local x, y, z = getCharCoordinates(PLAYER_PED)
@@ -3629,7 +3891,8 @@ function oreLib.startServices()
             local w = io.open(legacyCmdFile, 'w'); if w then w:write(''); w:close() end
         end
         local function buildStatus()
-            local px, py, pz = getCharCoordinates(PLAYER_PED)
+            local px,py,pz=0,0,0
+            if not oreLib.link.blocked then px,py,pz=getCharCoordinates(PLAYER_PED) end
             local ready, soon, total, minedSpots, expired, observedTimers = 0, 0, 0, 0, 0, 0
             local nowS = ostime()
             local spawnT = tonumber(cfg.main.spawn_time) or 380
@@ -3676,6 +3939,8 @@ function oreLib.startServices()
             local tnames = { 'mined_stone', 'mined_bronze', 'mined_silver', 'mined_gold', 'mined_metal' }
             for i = 1, 5 do kv(tnames[i], (_G.minedStats and _G.minedStats[i]) or 0) end
             kv('spawn_samples', spawnSamples.count)
+            kv('connection',oreLib.link.state)
+            kv('reconnect_attempts',oreLib.link.attempts)
             kv('scan', oreLib.scan.ok and 'ok' or 'error')
             kv('scan_ok_at', floor(oreLib.scan.lastOkAt or 0))
             if oreLib.scan.error then kv('scan_error', oreLib.scan.error) end
@@ -3733,7 +3998,15 @@ function oreLib.startServices()
         local deadSamples, hospitalSamples = 0, 0
         while true do
             wait(250)
-            if tobool(cfg.main.hospital) and (ui.autoroute.v or ui.automine.v) then
+            local ok,err=pcall(oreLib.linkTick,ostime())
+            if not ok then
+                if oreLib.link.state~='error' then
+                    oreLib.releaseInput()
+                    oreLib.log('[LINK] '..tostring(err))
+                end
+                oreLib.link.blocked,oreLib.link.state=true,'error'
+            end
+            if not oreLib.link.blocked and tobool(cfg.main.hospital) and (ui.autoroute.v or ui.automine.v) then
                 local px, py, pz = getCharCoordinates(PLAYER_PED)
                 if isCharDead(PLAYER_PED) then
                     deadSamples = deadSamples + 1
@@ -3799,6 +4072,19 @@ function oreLib.render()
     while true do
         wait(0)
         imgui.Process = ui.window.v
+        while oreLib.link.blocked do
+            oreLib.infiniteRun.update(false)
+            if oreLib.link.flying then
+                local ok,err=pcall(oreLib.flightStep,ostime())
+                if not ok then
+                    oreLib.link.flying=nil
+                    oreLib.link.state='error'
+                    oreLib.log('[LINK] flight: '..tostring(err))
+                end
+            end
+            wait(oreLib.link.flying and 0 or 100)
+            imgui.Process = ui.window.v
+        end
         oreLib.infiniteRun.update(ui.infrun.v)
         local px, py, pz = getCharCoordinates(PLAYER_PED)
         if ui.antifail.v and isCharPlayingAnim(PLAYER_PED, 'FALL_collapse') then
@@ -3937,7 +4223,7 @@ function main()
     oreLib.startScanning()
     oreLib.startNavigation()
     oreLib.startServices()
-    print('Arizona Miner 3.3.9: Loaded successfully (/miner, /mine)')
+    print('Arizona Miner 3.4.0: Loaded successfully (/miner, /mine)')
     oreLib.render()
 end
 function hook.onSetObjectMaterial(objectId, data)
