@@ -1,6 +1,6 @@
 script_name('Arizona Miner')
 script_authors('ownedflow / adapted for python-bot project')
-script_version('3.2.5-lua')
+script_version('3.2.6-lua')
 local imgui    = require 'imgui'
 local encoding = require 'encoding'
 local inicfg   = require 'inicfg'
@@ -2281,7 +2281,6 @@ function oreLib.startNavigation()
             while tgtAngle < 0   do tgtAngle = tgtAngle + 360 end
         end
         local lastCamT = osclock()
-        local camSwayPhase = math.random() * 6.28
         local function smoothCam()
             local nowT = osclock()
             local dt = nowT - lastCamT
@@ -2295,9 +2294,6 @@ function oreLib.startNavigation()
             local step = diff * k
             local maxStep = maxRate * dt
             if step > maxStep then step = maxStep elseif step < -maxStep then step = -maxStep end
-            if abs(diff) > 2.5 then
-                step = step + math.sin(nowT * 2.1 + camSwayPhase) * 2.5 * dt
-            end
             curAngle = curAngle + step
             while curAngle > 360 do curAngle = curAngle - 360 end
             while curAngle < 0   do curAngle = curAngle + 360 end
@@ -2905,7 +2901,13 @@ function oreLib.startNavigation()
                         local entry = getDist(cx, cy, cz, wp.x, wp.y, wp.z)
                         plan = oreLib.planPatrol(MINE_ROUTE, routeIdx, entry, now,
                             tonumber(cfg.main.spawn_time) or 380, forecastBlocked, navBlocked, osclock())
-                        if plan then direction, holdUntil = plan.direction, nil end
+                        if plan and plan.direction ~= direction then
+                            -- Keep the current patrol direction. Sudden reversals
+                            -- while walking make the character turn around repeatedly.
+                            plan = nil
+                        elseif plan then
+                            holdUntil = nil
+                        end
                     end
                     setPatrol(plan and 'forecast' or 'patrol')
                 end
@@ -2925,6 +2927,33 @@ function oreLib.startNavigation()
                     lastReachedIdx = routeIdx
                     routeIdx = nextWaypoint(routeIdx)
                     g1 = g1 + 1
+                end
+                -- A recorded route can double back over itself. Skip a short
+                -- zigzag only when the full direct corridor is traversable.
+                if not waiting and not plan then
+                    local initial = MINE_ROUTE[routeIdx]
+                    local cursor, travelled = routeIdx, getDist(cx, cy, cz, initial.x, initial.y, initial.z)
+                    local shortcut
+                    for _ = 1, 6 do
+                        local nextIndex = nextWaypoint(cursor)
+                        local a, b = MINE_ROUTE[cursor], MINE_ROUTE[nextIndex]
+                        local segment = getDist(a.x, a.y, a.z, b.x, b.y, b.z)
+                        if segment > 12 or abs(a.z - b.z) > 2.5
+                            or (navBlocked[nextIndex] or 0) > osclock() then break end
+                        travelled = travelled + segment
+                        local direct = getDist(cx, cy, cz, b.x, b.y, b.z)
+                        if direct <= 6 and travelled > direct + 2.5
+                            and laneClear(cx, cy, cz, b.x, b.y, b.z, true) then
+                            shortcut = nextIndex
+                        end
+                        if travelled > 16 then break end
+                        cursor = nextIndex
+                    end
+                    if shortcut then
+                        routeIdx = shortcut
+                        prevIdx, idxTimer, bestDistance = routeIdx, osclock(), math.huge
+                        oreLib.log(sfmt('[NAV] skipped route zigzag to waypoint %d', routeIdx))
+                    end
                 end
                 -- Reverse along the recorded route when the next waypoint stops
                 -- getting closer. Skipping ahead could cut across a wall or ledge.
@@ -3588,7 +3617,7 @@ function main()
     oreLib.startScanning()
     oreLib.startNavigation()
     oreLib.startServices()
-    print('Arizona Miner 3.2.5: Loaded successfully (/miner, /mine)')
+    print('Arizona Miner 3.2.6: Loaded successfully (/miner, /mine)')
     oreLib.render()
 end
 function hook.onSetObjectMaterial(objectId, data)
