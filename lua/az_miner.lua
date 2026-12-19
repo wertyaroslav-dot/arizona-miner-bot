@@ -1,6 +1,6 @@
 script_name('Arizona Miner')
 script_authors('ownedflow / adapted for python-bot project')
-script_version('3.3.3-lua')
+script_version('3.3.4-lua')
 local imgui    = require 'imgui'
 local encoding = require 'encoding'
 local inicfg   = require 'inicfg'
@@ -1016,6 +1016,18 @@ local function oreInsert(k, rec)
     dbSavePending = true
     return true
 end
+-- Keep the spatial index aligned with live object coordinates.
+local function oreSetPosition(k, rec, x, y, z)
+    local oldX, oldY = gridCell(rec.x), gridCell(rec.y)
+    local newX, newY = gridCell(x), gridCell(y)
+    if oldX ~= newX or oldY ~= newY then
+        local col = oreGrid[oldX]
+        if col and col[oldY] then col[oldY][k] = nil end
+        gridAdd(k, x, y)
+    end
+    if getDist(rec.x, rec.y, rec.z, x, y, z) > 0.05 then dbSavePending = true end
+    rec.x, rec.y, rec.z = x, y, z
+end
 local function oreKey(x, y, z)
     local cx, cy = gridCell(x), gridCell(y)
     for dx = -1, 1 do
@@ -1813,6 +1825,42 @@ function oreLib.initialize()
             sampAddChatMessage('{FFAA00}[Miner] ' .. oreLib.stop.detail, -1)
         end
     end)
+    sampRegisterChatCommand('minediag', function()
+        oreLib.flushLog()
+        local base = getWorkingDirectory() .. '\\config\\'
+        local out = io.open(base .. 'miner_diagnostic.txt', 'w')
+        if not out then
+            sampAddChatMessage('[Miner] Cannot write miner_diagnostic.txt', -1)
+            return
+        end
+        local x, y, z = getCharCoordinates(PLAYER_PED)
+        out:write('version=3.3.4\n', 'time=', tostring(ostime()), '\n',
+            sfmt('player=%.1f,%.1f,%.1f\n', x, y, z),
+            'ore_models=', oreLib.str(), '\n',
+            'scan=', oreLib.scan.ok and 'ok' or 'error', '\n',
+            'scan_age=', tostring(osclock() - (oreLib.scan.lastOkAt or 0)), '\n',
+            'route=', tostring(oreLib.patrol.mode), '\n',
+            'nav=', tostring(oreLib.navStats.mode), '\n')
+        local log = io.open(base .. 'ai_log.txt', 'r')
+        local ring, count = {}, 0
+        if log then
+            for line in log:lines() do
+                if line:find('[ORE-CHECK]', 1, true) or line:find('[SPAWN]', 1, true)
+                    or line:find('[TARGET]', 1, true) or line:find('[SCAN]', 1, true)
+                    or line:find('[EDGE]', 1, true) or line:find('[NAV]', 1, true) then
+                    count = count + 1
+                    ring[(count - 1) % 500 + 1] = line
+                end
+            end
+            log:close()
+        end
+        out:write('\n--- recent navigation events ---\n')
+        for n = math.max(1, count - 499), count do
+            out:write(ring[(n - 1) % 500 + 1], '\n')
+        end
+        out:close()
+        sampAddChatMessage('[Miner] Diagnostic saved: moonloader/config/miner_diagnostic.txt', -1)
+    end)
     sampRegisterChatCommand('oreadd', function(arg)
         local m = tonumber(tostring(arg or ''):match('%d+') or '')
         if m and oreLib.add(m) then
@@ -1913,7 +1961,7 @@ function oreLib.startScanning()
                                 if oreLib.inMine(x, y, z) then
                                     local k = oreKey(x, y, z)
                                     if not oreInsert(k, { x=x, y=y, z=z, ls=ostime(), ct=0, type=0 }) then
-                                        -- координаты существующей точки не трогаем: камни кластера разбросаны вокруг центра
+                                        oreSetPosition(k, oreDB[k], x, y, z)
                                     end
                                     activeNow[k] = true
                                     curNear[sfmt('%.1f|%.1f|%.1f', x, y, z)] = model
@@ -1922,10 +1970,8 @@ function oreLib.startScanning()
                                 -- 19300 (blankmodel) — невидимая метка точки месторождения (НЕ руда):
                                 -- только заводим/уточняем точку в базе, активность не выставляем.
                                 local k = oreKey(x, y, z)
-                                if not oreInsert(k, { x=x, y=y, z=z, ls=ostime(), ct=0, type=0 }) then
-                                    local od = oreDB[k]
-                                    if od then od.x, od.y, od.z = x, y, z end
-                                end
+                                -- Existing records retain the real ore coordinates.
+                                oreInsert(k, { x=x, y=y, z=z, ls=ostime(), ct=0, type=0 })
                             elseif playerAlive then
                                 local dx, dy = x - ppx, y - ppy
                                 if dx*dx + dy*dy < 12.25 and abs(z - ppz) < 2.5 then
@@ -2487,6 +2533,7 @@ function oreLib.startNavigation()
                 and oreLib.groundCorridor(x, y, z, dx, dy, probeDistance)
         end
         local lastFullSearch = -math.huge
+        local closeDiagnostics = {}
         local function closeReadyOreKey(px, py, pz, radius, exclude)
             if not freshOreScan() then return nil end
             local candidates = {}
@@ -2494,13 +2541,35 @@ function oreLib.startNavigation()
                 if ore.active == true then candidates[#candidates + 1] = {key = key, ore = ore} end
             end)
             local chars
-            return oreLib.nav.pickCloseOre(candidates, px, py, pz, radius, osclock(),
+            local now = osclock()
+            local chosen = oreLib.nav.pickCloseOre(candidates, px, py, pz, radius, now,
                 routeBanned, function(ore)
                     if not chars then chars = getAllChars() end
                     return isOreOccupied(ore.x, ore.y, ore.z, chars)
                 end, function(x, y, z, tx, ty, tz, objects)
                     return laneClear(x, y, z, tx, ty, tz, objects, true)
                 end, exclude)
+            if not chosen and not exclude then
+                for _, item in ipairs(candidates) do
+                    local ore, key = item.ore, item.key
+                    local distance = getDist(px, py, pz, ore.x, ore.y, ore.z)
+                    if distance <= radius and (not closeDiagnostics[key] or now - closeDiagnostics[key] >= 5) then
+                        local reason
+                        if abs(ore.z - pz) > 1.8 then reason = 'height'
+                        elseif (routeBanned[key] or 0) > now then reason = 'cooldown'
+                        else
+                            if not chars then chars = getAllChars() end
+                            if isOreOccupied(ore.x, ore.y, ore.z, chars) then reason = 'occupied'
+                            elseif not laneClear(px, py, pz, ore.x, ore.y, ore.z, false, true) then reason = 'path_blocked' end
+                        end
+                        if reason then
+                            closeDiagnostics[key] = now
+                            oreLib.log(sfmt('[ORE-CHECK] %s dist=%.1f dz=%.1f reason=%s', key, distance, ore.z-pz, reason))
+                        end
+                    end
+                end
+            end
+            return chosen
         end
         local function nearbyReadyOreKey(px, py, pz, radius)
             if not freshOreScan() then return nil end
@@ -3701,7 +3770,7 @@ function main()
     oreLib.startScanning()
     oreLib.startNavigation()
     oreLib.startServices()
-    print('Arizona Miner 3.3.3: Loaded successfully (/miner, /mine)')
+    print('Arizona Miner 3.3.4: Loaded successfully (/miner, /mine)')
     oreLib.render()
 end
 function hook.onSetObjectMaterial(objectId, data)

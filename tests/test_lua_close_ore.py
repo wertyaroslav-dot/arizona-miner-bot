@@ -24,6 +24,29 @@ class CloseOreTests(unittest.TestCase):
                 assert(not laneClear(0,0,0,4,0,3,false,true))
             """)
 
+    def test_live_position_moves_spatial_index_across_grid_cells(self):
+        try:
+            from lupa import luajit20, luajit21
+        except ImportError:
+            self.skipTest('lupa unavailable')
+        source = (Path(__file__).parents[1] / 'lua/az_miner.lua').read_bytes()
+        index = source[source.index(b'local GRID_CELL ='):source.index(b'-- Plan a visit using distance')]
+        for engine in (luajit20, luajit21):
+            lua = engine.LuaRuntime(encoding=None)
+            lua.execute(b"""
+                floor,ceil=math.floor,math.ceil
+                oreDB={};oreCount=0;dbSavePending=false
+                sfmt=string.format
+                function getDist(x,y,z,a,b,c) return math.sqrt((x-a)^2+(y-b)^2+(z-c)^2) end
+            """+index+b"""
+                assert(oreInsert('ore',{x=3.9,y=0,z=0}))
+                oreSetPosition('ore',oreDB.ore,4.2,0,0)
+                local seen=0
+                forEachOreNear(4.2,0,0,function(k,d) assert(k=='ore' and d.x==4.2);seen=seen+1 end)
+                assert(seen==1)
+                assert(oreGrid[0][0].ore==nil)
+            """)
+
     def test_passerby_does_not_block_nearby_ore(self):
         try:
             from lupa import luajit20, luajit21
@@ -82,7 +105,7 @@ class CloseOreTests(unittest.TestCase):
         setup = b'''
             oreLib = {log=function() end}
             ceil,abs,sqrt = math.ceil,math.abs,math.sqrt
-            GRID_CELL=4
+            GRID_CELL=4; sfmt=string.format
             routeBanned={blocked=999}
             oreDB={far={x=100,y=0,z=0,active=true},
                    near={x=2,y=0,z=0,active=true},
