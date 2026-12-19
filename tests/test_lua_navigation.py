@@ -156,6 +156,40 @@ class NavigationTests(unittest.TestCase):
             assert(upper == nil)
         ''')
 
+    def test_round_corner_progress_and_safe_fallback(self):
+        self.run_lua(b"""
+            local route={{x=4,y=0,z=0},{x=4,y=8,z=0},{x=0,y=0,z=0}}
+            local function aim(x,blocked,safe)
+                return oreLib.nav.patrolAim(route,1,function(i) return i+1 end,
+                    x,0,0,7,blocked,1,function(...) return safe end)
+            end
+            assert(aim(0,{},true).y==3)
+            assert(aim(0.5,{},true).y==3.5)
+            assert(aim(0,{},false)==route[1])
+            assert(aim(0,{[2]=2},true)==route[1])
+            route[2].z=4
+            assert(aim(0,{},true)==route[1])
+        """)
+
+    def test_patrol_can_keep_moving_through_turn_but_not_reverse(self):
+        self.run_lua(b"""
+            local decide=oreLib.nav.movementDecision
+            local moving,sprint=decide(0.55,true,true,false,true,7,true,true,false)
+            assert(moving and not sprint)
+            assert(not decide(-0.2,true,true,false,true,7,true,true,false))
+            assert(not decide(0.55,true,false,true,true,4,true,false,true))
+        """)
+
+    def test_ore_sprint_brakes_before_arrival(self):
+        self.run_lua(b"""
+            local decide=oreLib.nav.movementDecision
+            local _,start=decide(1,true,false,true,true,3.8,true,false,true)
+            local _,keep=decide(1,true,start,true,true,3,true,false,true)
+            local _,brake=decide(1,true,keep,true,true,2.6,true,false,true)
+            local _,unsafe=decide(1,true,keep,true,true,4,false,false,true)
+            assert(start and keep and not brake and not unsafe)
+        """)
+
 
 if __name__ == '__main__':
     unittest.main()
