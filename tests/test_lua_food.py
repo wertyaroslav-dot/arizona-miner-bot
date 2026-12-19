@@ -75,6 +75,17 @@ class FoodTests(unittest.TestCase):
                 food.tick()
                 assert(sent=='/cheeps')
                 sent=nil
+                food.method.v=3
+                time=230
                 food.tick()
                 assert(sent==nil)
+                time=261
+                food.tick()
+                assert(sent=='/jmeat')
+                sent=nil
+                message="event.arizonahud.playerSatiety', `[80]`"
+                onReceivePacket(220,0)
+                time=322
+                food.tick()
+                assert(sent==nil and food.value==80)
             """)

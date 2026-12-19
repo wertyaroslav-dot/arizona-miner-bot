@@ -1,6 +1,6 @@
 script_name('Arizona Miner')
 script_authors('ownedflow / adapted for python-bot project')
-script_version('3.4.3-lua')
+script_version('3.4.4-lua')
 local imgui    = require 'imgui'
 local encoding = require 'encoding'
 local inicfg   = require 'inicfg'
@@ -113,7 +113,7 @@ local cfgDefault = {
         active = ''
     },
     auto = {
-        eat_enabled = false, eat_method = 1, lunch_key = 0, eat_threshold = 1,
+        eat_enabled = false, eat_method = 1, lunch_key = 0, eat_threshold = 30,
         auto_respond = false,
         auto_respond_text = '',
         auto_respond_delay = 3
@@ -1243,7 +1243,7 @@ local food = {
     enabled = imBool(tobool(cfg.auto.eat_enabled)),
     lunchKey = imInt(mmin(9, mmax(0, tonumber(cfg.auto.lunch_key) or 0))),
     method = imInt(mmin(7, mmax(1, tonumber(cfg.auto.eat_method) or 1))),
-    threshold = imInt(mmin(99, mmax(1, tonumber(cfg.auto.eat_threshold) or 1))),
+    threshold = imInt(mmin(99, mmax(1, tonumber(cfg.auto.eat_threshold) or 30))),
     names = {u8'Чипсы', u8'Рыба', u8'Оленина', u8'Мешок с мясом', u8'Холодильник', u8'Семейная квартира', u8'Комплексный обед'},
     commands = {'/cheeps', '/jfish', '/jmeat', '/meatbag'},
     dialogs = { [5] = {{7238,0},{174,1},{2431,2},{185,6}}, [6] = {{1825,6}} },
@@ -1268,6 +1268,7 @@ function onReceivePacket(id, bs)
             local length = raknetBitStreamReadInt32(bs)
             if length > 0 and length < 10000 and length * 8 <= raknetBitStreamGetNumberOfUnreadBits(bs) then
                 local message = raknetBitStreamReadString(bs, length)
+                message = message:gsub("[\r\n]", "")
                 local value = tonumber(message:match("event%.arizonahud%.playerSatiety'%s*,%s*`%[(%d+)%]`"))
                 if value and value <= 100 then food.value, food.at = value, osclock() end
             end
@@ -1308,13 +1309,18 @@ function food.tick()
         or now < food.nextAt or sampIsDialogActive() then return end
     local method = food.method.v
     if method == 7 and food.lunchKey.v == 0 then return end
-    food.value, food.nextAt = nil, now + 8
+    -- Retain the last reading. Some HUDs send updates only when it changes.
+    -- A longer cooldown avoids rapid repeated consumption on delayed updates.
+    food.nextAt = now + 60
     oreLib.log('[FOOD] attempt: ' .. tostring(method))
     if method == 7 then
         local key = 0x30 + food.lunchKey.v
-        setVirtualKeyDown(key, true)
-        wait(100)
-        setVirtualKeyDown(key, false)
+        local ok, err = pcall(function()
+            setVirtualKeyDown(key, true)
+            wait(100)
+        end)
+        pcall(setVirtualKeyDown, key, false)
+        if not ok then oreLib.log('[FOOD] key error: ' .. tostring(err)) end
         return
     end
     if food.commands[method] then sampSendChat(food.commands[method]); return end
@@ -1789,7 +1795,7 @@ function imgui.OnDrawFrame()
     local w,h = math.min(810,sw-32), math.min(620,sh-48)
     imgui.SetNextWindowSize(imgui.ImVec2(w,h), imgui.Cond.FirstUseEver)
     imgui.SetNextWindowPos(imgui.ImVec2(floor((sw-w)/2),floor((sh-h)/2)),imgui.Cond.FirstUseEver)
-    if imgui.Begin('ARIZONA MINER    /    3.4.3###miner_dashboard', ui.window, imgui.WindowFlags.NoCollapse) == false then
+    if imgui.Begin('ARIZONA MINER    /    3.4.4###miner_dashboard', ui.window, imgui.WindowFlags.NoCollapse) == false then
         imgui.End()
         return
     end
@@ -1822,6 +1828,9 @@ function imgui.OnDrawFrame()
                 imgui.TextWrapped(u8'Автоеда: недоступно чтение сытости. Проверьте moonloader.log.')
             elseif food.value then
                 imgui.Text(sfmt(u8'Сытость: %d%% (порог %d%%)', food.value, food.threshold.v))
+                if osclock() - food.at > 600 then
+                    imgui.TextWrapped(u8'Данные сытости устарели. Ожидаю обновления HUD.')
+                end
             else
                 imgui.TextWrapped(u8'Автоеда: ожидаю обновление сытости от HUD.')
             end
@@ -2237,11 +2246,15 @@ function oreLib.initialize()
             return
         end
         local x, y, z = getCharCoordinates(PLAYER_PED)
-        out:write('version=3.4.3\n', 'time=', tostring(ostime()), '\n',
+        out:write('version=3.4.4\n', 'time=', tostring(ostime()), '\n',
             sfmt('player=%.1f,%.1f,%.1f\n', x, y, z),
             'link_state=',oreLib.link.state,' manual=',tostring(oreLib.link.manual==true),
             ' pending=',tostring(oreLib.link.pending==true),' auto_flight=',tostring(oreLib.link.flight.v),
             ' last=',tostring(oreLib.link.notice or '-'),'\n',
+            'food_enabled=',tostring(food.enabled.v),' method=',tostring(food.method.v),
+            ' threshold=',tostring(food.threshold.v),' satiety=',tostring(food.value or 'unknown'),
+            ' age=',tostring(food.at and (osclock()-food.at) or 'unknown'),
+            ' packet_error=',tostring(food.packetUnavailable==true),'\n',
             'ore_models=', oreLib.str(), '\n',
             'scan=', oreLib.scan.ok and 'ok' or 'error', '\n',
             'scan_age=', tostring(osclock() - (oreLib.scan.lastOkAt or 0)), '\n',
@@ -2251,7 +2264,7 @@ function oreLib.initialize()
         local ring, count = {}, 0
         if log then
             for line in log:lines() do
-                if line:find('[LINK]', 1, true) or line:find('[ORE-CHECK]', 1, true) or line:find('[SPAWN]', 1, true)
+                if line:find('[FOOD]', 1, true) or line:find('[LINK]', 1, true) or line:find('[ORE-CHECK]', 1, true) or line:find('[SPAWN]', 1, true)
                     or line:find('[TARGET]', 1, true) or line:find('[SCAN]', 1, true)
                     or line:find('[EDGE]', 1, true) or line:find('[NAV]', 1, true) then
                     count = count + 1
@@ -4360,7 +4373,7 @@ function main()
     oreLib.startScanning()
     oreLib.startNavigation()
     oreLib.startServices()
-    print('Arizona Miner 3.4.3: Loaded successfully (/miner, /mine)')
+    print('Arizona Miner 3.4.4: Loaded successfully (/miner, /mine)')
     oreLib.render()
 end
 function hook.onSetObjectMaterial(objectId, data)
