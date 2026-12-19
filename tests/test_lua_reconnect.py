@@ -135,8 +135,9 @@ class ReconnectTests(unittest.TestCase):
             function getActiveInterior() return 1 end
             tick(19);assert(not r.flying and r.state=='interior')
             function getActiveInterior() return 0 end
-            tick(20);assert(not r.flying and r.state=='obstacle')
+            tick(20);assert(not r.flying and r.state=='roof' and not r.sent)
             assert(sent==0 and r.blocked)
+            processLineOfSight=no;tick(21);assert(r.flying and r.state=='rise')
         """)
 
     def test_controlled_descent_after_obstruction(self):
@@ -199,4 +200,40 @@ class ReconnectTests(unittest.TestCase):
             assert(r.restart and attempts==12)
             ui.bot_paused=true;tick(8600);tick(9000)
             assert(not r.pending and not r.restart and attempts==12)
+        """)
+
+    def test_manual_takeoff_without_reconnect_or_mining(self):
+        self.simulate(b"""
+            r.enabled.v=false;r.flight.v=false;ui.autoroute.v=false;ui.automine.v=false
+            tick(1);assert(oreLib.requestFlight());tick(2)
+            assert(r.manual and r.blocked and not r.pending)
+            processLineOfSight=no;tick(4);assert(not r.flying)
+            tick(5);assert(r.flying and not oreLib.requestFlight())
+            oreLib.flightStep(5);assert(sent==1 and vz>0)
+            local x,y,z=100,0,0
+            function getCharCoordinates() return x,y,z end
+            function processLineOfSight(a,b,c,d,e,h) return h<=-1 end
+            for frame=1,5400 do
+                local t=5+frame/60
+                if frame%15==0 then tick(t) end
+                oreLib.flightStep(t)
+                x=x+vx*50/60;y=y+vy*50/60;z=z+vz*50/60
+                if not r.flying then tick(t);break end
+            end
+            assert(r.notice=='landed' and not r.locked)
+            assert(not r.manual and not r.blocked and not r.flying)
+            assert(not ui.autoroute.v and not ui.automine.v and not r.flight.v and not r.enabled.v)
+        """)
+
+    def test_preflight_guards_and_cancel(self):
+        self.simulate(b"""
+            r.locked=true;assert(not oreLib.requestFlight());r.locked=false
+            ui.bot_paused=true;assert(not oreLib.requestFlight());ui.bot_paused=false
+            tick(1);assert(oreLib.requestFlight());sampIsDialogActive=yes;tick(2)
+            assert(r.state=='controls')
+            sampIsDialogActive=no;tick(4);setCharVelocity=nil;tick(7)
+            assert(r.state=='velocity' and not r.flying)
+            oreLib.endManual('cancelled');tick(8);assert(not r.blocked and not r.manual)
+            arrived=true;assert(oreLib.requestFlight());tick(9);tick(12)
+            assert(r.notice=='already' and not r.flying and sent==0)
         """)

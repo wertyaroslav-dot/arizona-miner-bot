@@ -82,6 +82,8 @@ end
 width=810
 im.BeginChild=nil; im.EndChild=nil
 draw('##tab3')
+draw('##flyNow')
+draw('##cancelFlight')
 draw('##power')
 draw('##session')
 draw('##session')
