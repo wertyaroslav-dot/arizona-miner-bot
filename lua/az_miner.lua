@@ -1,6 +1,6 @@
 script_name('Arizona Miner')
 script_authors('ownedflow / adapted for python-bot project')
-script_version('3.4.2-lua')
+script_version('3.4.3-lua')
 local imgui    = require 'imgui'
 local encoding = require 'encoding'
 local inicfg   = require 'inicfg'
@@ -1358,6 +1358,46 @@ function oreLib.endManual(reason)
     r.notice=reason
     oreLib.log('[LINK] manual flight '..reason)
 end
+-- Single local coordinate request with delayed verification.
+function oreLib.teleportToMine()
+    local r=oreLib.link
+    if r.locked or r.flying or r.manual or r.pending or ui.bot_paused or oreLib.stop.reason then
+        return false, 'busy'
+    end
+    if sampGetGamestate()~=3 or not doesCharExist(PLAYER_PED)
+        or not sampIsLocalPlayerSpawned or not sampIsLocalPlayerSpawned()
+        or isCharDead(PLAYER_PED) or isCharInAnyCar(PLAYER_PED)
+        or sampIsDialogActive() or sampIsChatInputActive() or isPauseMenuActive() then
+        return false, 'controls'
+    end
+    local target=MINE_ROUTE[1]
+    if not target or not oreLib.inMine(target.x,target.y,target.z) then return false, 'badRoute' end
+    r.manual,r.blocked=true,true
+    r.state='teleport'
+    oreLib.releaseInput()
+    oreLib.scan.ok,oreLib.scan.lastOkAt=false,0
+    local ok,err=pcall(function()
+        lua_thread.create(function()
+            local moved,problem=pcall(setCharCoordinates,PLAYER_PED,target.x,target.y,target.z)
+            if moved then wait(1500) end
+            if sampGetGamestate()~=3 then
+                oreLib.lockFlight('teleport disconnected')
+                return
+            end
+            local x,y,z=getCharCoordinates(PLAYER_PED)
+            local success=moved and oreLib.arrivedAtMine(x,y,z)
+            oreLib.endManual(success and 'teleported' or 'teleportFailed')
+            oreLib.log('[LINK] teleport '..tostring(success)..' '..tostring(problem or ''))
+        end)
+    end)
+    if not ok then
+        oreLib.endManual('teleportFailed')
+        oreLib.log('[LINK] teleport error '..tostring(err))
+        return false,'teleportFailed'
+    end
+    return true
+end
+
 function oreLib.flightVector(x,y,z,target,altitude,phase)
     local dx,dy=target.x-x,target.y-y
     local dist=math.sqrt(dx*dx+dy*dy)
@@ -1635,8 +1675,14 @@ function oreLib.linkMenu()
             oreLib.requestFlight()
         end
     end
+    if not r.manual and not r.requested and not r.flying and not r.locked then
+        if imgui.Button(u8'Телепорт на шахту##tpMine',imgui.ImVec2(-1,30)) then
+            local ok,reason=oreLib.teleportToMine()
+            if not ok then r.notice=reason end
+        end
+    end
     imgui.TextWrapped(u8'Полёт может привести к блокировке аккаунта. При разрыве в полёте или скачке координат возврат отключится.')
-    local labels={roof=u8'Сверху препятствие. Выйдите на открытое место',
+    local labels={teleport=u8'Проверка телепорта',teleported=u8'Шахта достигнута',teleportFailed=u8'Перемещение не подтверждено',busy=u8'Перемещение занято или бот на паузе',roof=u8'Сверху препятствие. Выйдите на открытое место',
         controls=u8'Закройте чат и диалоги, выйдите из транспорта',
         countdown=u8'Проверка перед взлётом (3 с)',already=u8'Вы уже на шахте',
         cancelled=u8'Полёт отменён',badRoute=u8'Первая точка маршрута вне шахты',
@@ -1743,7 +1789,7 @@ function imgui.OnDrawFrame()
     local w,h = math.min(810,sw-32), math.min(620,sh-48)
     imgui.SetNextWindowSize(imgui.ImVec2(w,h), imgui.Cond.FirstUseEver)
     imgui.SetNextWindowPos(imgui.ImVec2(floor((sw-w)/2),floor((sh-h)/2)),imgui.Cond.FirstUseEver)
-    if imgui.Begin('ARIZONA MINER    /    3.4.2###miner_dashboard', ui.window, imgui.WindowFlags.NoCollapse) == false then
+    if imgui.Begin('ARIZONA MINER    /    3.4.3###miner_dashboard', ui.window, imgui.WindowFlags.NoCollapse) == false then
         imgui.End()
         return
     end
@@ -2191,7 +2237,7 @@ function oreLib.initialize()
             return
         end
         local x, y, z = getCharCoordinates(PLAYER_PED)
-        out:write('version=3.4.2\n', 'time=', tostring(ostime()), '\n',
+        out:write('version=3.4.3\n', 'time=', tostring(ostime()), '\n',
             sfmt('player=%.1f,%.1f,%.1f\n', x, y, z),
             'link_state=',oreLib.link.state,' manual=',tostring(oreLib.link.manual==true),
             ' pending=',tostring(oreLib.link.pending==true),' auto_flight=',tostring(oreLib.link.flight.v),
@@ -4314,7 +4360,7 @@ function main()
     oreLib.startScanning()
     oreLib.startNavigation()
     oreLib.startServices()
-    print('Arizona Miner 3.4.2: Loaded successfully (/miner, /mine)')
+    print('Arizona Miner 3.4.3: Loaded successfully (/miner, /mine)')
     oreLib.render()
 end
 function hook.onSetObjectMaterial(objectId, data)
