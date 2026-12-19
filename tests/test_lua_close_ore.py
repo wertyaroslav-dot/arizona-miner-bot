@@ -15,13 +15,33 @@ class CloseOreTests(unittest.TestCase):
             lua = engine.LuaRuntime(encoding=None)
             lua.execute(b"""
                 abs,sqrt,mmax=math.abs,math.sqrt,math.max
-                oreLib={groundCorridor=function(x,y,z,dx,dy,d) return d<=2.3 end}
-                function rayClearAhead(x,y,z,dx,dy,d) return d<=2.3 end
+                oreLib={groundCorridor=function(x,y,z,dx,dy,d) return d<=3.1 end}
+                function rayClearAhead(x,y,z,dx,dy,d) return d<=3.1 end
             """+lane+b"""
                 assert(laneClear(0,0,0,4,0,0,false,true))
                 assert(not laneClear(0,0,0,4,0,0,true,false))
                 assert(not laneClear(0,0,0,4,0,0,false,false))
                 assert(not laneClear(0,0,0,4,0,3,false,true))
+            """)
+
+    def test_passerby_does_not_block_nearby_ore(self):
+        try:
+            from lupa import luajit20, luajit21
+        except ImportError:
+            self.skipTest('lupa unavailable')
+        source = (Path(__file__).parents[1] / 'lua/az_miner.lua').read_bytes()
+        occupied = source[source.index(b'local function isOreOccupied('):source.index(b'local routeNameBuf')]
+        for engine in (luajit20, luajit21):
+            lua=engine.LuaRuntime(encoding=None)
+            lua.execute(b"""
+                PLAYER_PED=1
+                function getAllChars() return {1,2} end
+                function doesCharExist() return true end
+                function getCharCoordinates() return otherX,0,0 end
+                function getDist(x,y,z,a,b,c) return math.sqrt((x-a)^2+(y-b)^2+(z-c)^2) end
+            """+occupied+b"""
+                otherX=4; assert(not isOreOccupied(0,0,0))
+                otherX=1; assert(isOreOccupied(0,0,0))
             """)
 
     def test_arrival_checks_path_up_to_rock_and_faces_target(self):

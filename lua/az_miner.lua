@@ -1,6 +1,6 @@
 script_name('Arizona Miner')
 script_authors('ownedflow / adapted for python-bot project')
-script_version('3.3.2-lua')
+script_version('3.3.3-lua')
 local imgui    = require 'imgui'
 local encoding = require 'encoding'
 local inicfg   = require 'inicfg'
@@ -927,7 +927,8 @@ local function isOreOccupied(x, y, z, charsList)
         for _, ped in ipairs(chars) do
             if ped ~= PLAYER_PED and doesCharExist(ped) then
                 local cx, cy, cz = getCharCoordinates(ped)
-                if getDist(cx, cy, cz, x, y, z) < 5.0 then return true end
+                -- A passer-by several metres away does not occupy this rock.
+                if getDist(cx, cy, cz, x, y, z) < 2.2 then return true end
             end
         end
         return false
@@ -2480,7 +2481,7 @@ function oreLib.startNavigation()
             dx, dy = dx / distance, dy / distance
             -- Ore targets only require reaching mining distance. Probing inside
             -- the rock often reports no floor or a wall at the target itself.
-            local probeDistance = oreTarget and mmax(0, distance - 1.8) or distance
+            local probeDistance = oreTarget and mmax(0, distance - 1.0) or distance
             if probeDistance <= 0.2 then return true end
             return rayClearAhead(x, y, z, dx, dy, probeDistance, withObjects)
                 and oreLib.groundCorridor(x, y, z, dx, dy, probeDistance)
@@ -2503,7 +2504,7 @@ function oreLib.startNavigation()
         end
         local function nearbyReadyOreKey(px, py, pz, radius)
             if not freshOreScan() then return nil end
-            local close = closeReadyOreKey(px, py, pz, radius or 8)
+            local close = closeReadyOreKey(px, py, pz, radius or 12)
             if close then return close end
             if radius then return nil end
             local clk = osclock()
@@ -2596,7 +2597,7 @@ function oreLib.startNavigation()
                     if retarget and target then
                         local targetDistance = getDist(cx, cy, cz, target.x, target.y, target.z)
                         if targetDistance > 3.5 then
-                            local closeOre = closeReadyOreKey(cx, cy, cz, math.min(8, targetDistance - 2), targetKey)
+                            local closeOre = closeReadyOreKey(cx, cy, cz, math.min(10, targetDistance - 2), targetKey)
                             if closeOre then
                                 stopMoving()
                                 oreLib.log('[TARGET] nearby spawn interrupts distant approach: ' .. closeOre)
@@ -2730,7 +2731,7 @@ function oreLib.startNavigation()
                     if not canNavigate() then st = 'abort' end
                 end
                 if st == 'arrived' then
-                    st = runToCoord(d.x, d.y, d.z, 1.8, not keepTarget, tgtKey)
+                    st = runToCoord(d.x, d.y, d.z, 1.0, not keepTarget, tgtKey)
                 end
                 if st == 'arrived' or st == 'gone' or st == 'occupied'
                     or st == 'retarget' or st == 'abort' then break end
@@ -2975,8 +2976,7 @@ function oreLib.startNavigation()
                       and getDist(cx, cy, cz, MINE_ROUTE[routeIdx].x, MINE_ROUTE[routeIdx].y, MINE_ROUTE[routeIdx].z) < ROUTE_ARRIVE do
                     if plan and routeIdx == plan.index then
                         local now = ostime()
-                        if not holdUntil then holdUntil = math.min(now + 4, plan.at + 1) end
-                        if now < holdUntil then waiting = true; break end
+                        -- Keep patrolling; a future spawn is only a forecast.
                         holdUntil = nil
                         forecastBlocked[plan.key] = now + 45
                         plan = nil
@@ -3045,10 +3045,9 @@ function oreLib.startNavigation()
                     navBlockedVersion = navBlockedVersion + 1
                     oreLib.navStats.blocked = oreLib.navStats.blocked + 1
                     if routeIdx == lastReachedIdx then stopMoving(); return 'no_route_entry' end
-                    direction = -direction
-                    routeIdx = lastReachedIdx
-                    prevIdx, idxTimer, bestDistance = routeIdx, osclock(), math.huge
-                    oreLib.log(sfmt('[NAV] reversing patrol at blocked waypoint %d', routeIdx))
+                    oreLib.log(sfmt('[NAV] blocked patrol waypoint %d; reacquire route', routeIdx))
+                    stopMoving()
+                    return 'no_route_entry'
                 end
                 -- aim at a point a few metres further along -> continuous running
                 local ti, tw = routeIdx, MINE_ROUTE[routeIdx]
@@ -3088,9 +3087,9 @@ function oreLib.startNavigation()
                             navBlocked[routeIdx] = osclock() + 30
                             navBlockedVersion = navBlockedVersion + 1
                             oreLib.navStats.blocked = oreLib.navStats.blocked + 1
-                            direction = -direction
-                            routeIdx = lastReachedIdx
-                            bounces = 0
+                            oreLib.log(sfmt('[NAV] patrol stuck at waypoint %d; reacquire route', routeIdx))
+                            stopMoving()
+                            return 'no_route_entry'
                         end
                     else
                         bounces = 0
@@ -3702,7 +3701,7 @@ function main()
     oreLib.startScanning()
     oreLib.startNavigation()
     oreLib.startServices()
-    print('Arizona Miner 3.3.2: Loaded successfully (/miner, /mine)')
+    print('Arizona Miner 3.3.3: Loaded successfully (/miner, /mine)')
     oreLib.render()
 end
 function hook.onSetObjectMaterial(objectId, data)
