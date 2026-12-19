@@ -1,6 +1,6 @@
 script_name('Arizona Miner')
 script_authors('ownedflow / adapted for python-bot project')
-script_version('3.2.6-lua')
+script_version('3.2.7-lua')
 local imgui    = require 'imgui'
 local encoding = require 'encoding'
 local inicfg   = require 'inicfg'
@@ -2672,7 +2672,7 @@ function oreLib.startNavigation()
                     if not canNavigate() then st = 'abort' end
                 end
                 if st == 'arrived' then
-                    st = runToCoord(d.x, d.y, d.z, 2.5, not keepTarget, tgtKey)
+                    st = runToCoord(d.x, d.y, d.z, 1.8, not keepTarget, tgtKey)
                 end
                 if st == 'arrived' or st == 'gone' or st == 'occupied'
                     or st == 'retarget' or st == 'abort' then break end
@@ -3079,11 +3079,11 @@ function oreLib.startNavigation()
                     else
                         stopMoving()
                         oreLib.patrol = {mode = 'return'}
-                        if not returnToRoute() then wait(500) end
+                        if not returnToRoute() then wait(2000) end
                         resync = true
                     end
                     if st == 'no_route_entry' or st == 'off_route' then
-                        returnToRoute()
+                        if not returnToRoute() then wait(2000) end
                         resync = true
                     end
                     if st == 'ore' and detourKey then
@@ -3617,7 +3617,7 @@ function main()
     oreLib.startScanning()
     oreLib.startNavigation()
     oreLib.startServices()
-    print('Arizona Miner 3.2.6: Loaded successfully (/miner, /mine)')
+    print('Arizona Miner 3.2.7: Loaded successfully (/miner, /mine)')
     oreLib.render()
 end
 function hook.onSetObjectMaterial(objectId, data)
